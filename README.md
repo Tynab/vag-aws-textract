@@ -1,0 +1,2 @@
+# vag-aws-textract
+
