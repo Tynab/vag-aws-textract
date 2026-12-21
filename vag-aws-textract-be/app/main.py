@@ -1,40 +1,136 @@
 import asyncio
+import logging
 import tempfile
 import uuid
 from contextlib import asynccontextmanager
+from datetime import timedelta
 from pathlib import Path
+from typing import Any
 
-from fastapi import Depends, FastAPI, File, Form, HTTPException, UploadFile, status
+from botocore.exceptions import BotoCoreError, ClientError
+from fastapi import Depends, FastAPI, File, Form, HTTPException, Response, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from sqlalchemy import select, text
+from openai import OpenAIError
+from pinecone.exceptions import PineconeException
+from sqlalchemy import func, or_, select, text
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.aws_services import aws
+from app.aws_services import StorageError, aws
+from app.body_limit import BodySizeLimitMiddleware
 from app.config import settings
 from app.database import engine, get_db
-from app.indexing import answer_with_visuals, embeddings
-from app.models import Activity, Document, DocumentStatus, QueryLog, User
-from app.schemas import AskRequest, AskResponse, DocumentOut, LoginRequest, RegisterRequest, TokenOut, UserOut
-from app.security import create_token, current_user, hash_password, verify_password
+from app.indexing import PipelineError, answer_with_visuals, embeddings, is_stale, now
+from app.models import (
+    PENDING_STATUSES,
+    WORKING_STATUSES,
+    Activity,
+    Document,
+    DocumentStatus,
+    QueryLog,
+    User,
+)
+from app.schemas import (
+    AskRequest,
+    AskResponse,
+    DocumentOut,
+    LimitsOut,
+    LinkOut,
+    LoginRequest,
+    RegisterRequest,
+    TokenOut,
+    UserOut,
+)
+from app.security import create_token, current_user, failed_logins, hash_password, verify_password
+from app.uploads import MAX_IMAGE_BYTES, UploadRejected, check_file, clean_filename
 from app.vector_store import vector_store
 
-ALLOWED_TYPES = {
-    "application/pdf": ".pdf", "image/png": ".png",
-    "image/jpeg": ".jpg", "image/tiff": ".tiff",
+logger = logging.getLogger(__name__)
+
+UPSTREAM_ERRORS: tuple[type[Exception], ...] = (
+    BotoCoreError,
+    ClientError,
+    OpenAIError,
+    PineconeException,
+    StorageError,
+)
+# Textract errors caused by the file itself rather than by AWS or our configuration.
+BAD_DOCUMENT_ERRORS = {
+    "BadDocumentException": "Textract không đọc được tệp này (định dạng hoặc nội dung lỗi)",
+    "UnsupportedDocumentException": "Textract không hỗ trợ tệp này",
+    "DocumentTooLargeException": "Tệp vượt giới hạn kích thước hoặc số trang của Textract",
 }
+START_ERRORS: tuple[type[Exception], ...] = (*UPSTREAM_ERRORS, RuntimeError)
+DAY = timedelta(hours=24)
 
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
+    logging.basicConfig(
+        level=settings.log_level.upper(), format="%(asctime)s %(levelname)s %(name)s %(message)s"
+    )
     yield
     await engine.dispose()
 
 
-app = FastAPI(title="LegalSight Textract VAG API", version="1.0.0", lifespan=lifespan)
-app.add_middleware(
-    CORSMiddleware, allow_origins=settings.cors_origin_list, allow_credentials=True,
-    allow_methods=["*"], allow_headers=["*"],
+docs_enabled = not settings.is_production
+app = FastAPI(
+    title="LegalSight Textract VAG API",
+    version="1.1.0",
+    lifespan=lifespan,
+    docs_url="/docs" if docs_enabled else None,
+    redoc_url="/redoc" if docs_enabled else None,
+    openapi_url="/openapi.json" if docs_enabled else None,
 )
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=settings.cors_origin_list,
+    allow_credentials=True,
+    allow_methods=["GET", "POST", "DELETE"],
+    allow_headers=["Authorization", "Content-Type"],
+)
+# Multipart framing adds a little on top of the file itself.
+app.add_middleware(
+    BodySizeLimitMiddleware,
+    max_bytes=settings.max_upload_bytes + 1024 * 1024,
+    message=f"Tệp vượt quá {settings.max_upload_mb} MB",
+)
+
+
+def upstream_unavailable(exc: Exception, action: str) -> HTTPException:
+    logger.error("%s failed: %s", action, exc, exc_info=exc)
+    return HTTPException(502, "Dịch vụ lưu trữ hoặc AI tạm thời không phản hồi. Hãy thử lại sau.")
+
+
+def is_locked(document: Document) -> bool:
+    """A worker owns the document, or its upload request is still running."""
+    if document.status in WORKING_STATUSES:
+        return not is_stale(document)
+    if document.status == DocumentStatus.UPLOADED:
+        return document.created_at > now() - timedelta(minutes=settings.processing_stale_minutes)
+    return False
+
+
+def document_out(document: Document) -> DocumentOut:
+    out = DocumentOut.model_validate(document)
+    out.locked = is_locked(document)
+    return out
+
+
+async def owned_document(
+    db: AsyncSession, user: User, document_id: uuid.UUID, lock: bool = False
+) -> Document:
+    query = select(Document).where(Document.id == document_id, Document.owner_id == user.id)
+    if lock:
+        query = query.with_for_update()
+    document = await db.scalar(query)
+    if not document:
+        raise HTTPException(404, "Không tìm thấy tài liệu")
+    return document
+
+
+def prefix_of(document: Document) -> str:
+    return document.s3_key.rsplit("/raw/", 1)[0]
 
 
 @app.get("/health/live")
@@ -43,31 +139,69 @@ async def live() -> dict[str, str]:
 
 
 @app.get("/health/ready")
-async def ready(db: AsyncSession = Depends(get_db)) -> dict[str, str]:
-    await db.execute(text("SELECT 1"))
+async def ready(response: Response, db: AsyncSession = Depends(get_db)) -> dict[str, str]:
+    try:
+        await db.execute(text("SELECT 1"))
+    except (OSError, SQLAlchemyError):
+        logger.exception("Database is not reachable")
+        response.status_code = 503
+        return {"status": "unavailable"}
     return {"status": "ready"}
+
+
+@app.get("/api/v1/config", response_model=LimitsOut)
+async def limits() -> LimitsOut:
+    return LimitsOut(
+        max_upload_mb=settings.max_upload_mb,
+        max_image_mb=MAX_IMAGE_BYTES // (1024 * 1024),
+        max_document_pages=settings.max_document_pages,
+        allow_registration=settings.allow_registration,
+    )
 
 
 @app.post("/api/v1/auth/register", response_model=TokenOut, status_code=201)
 async def register(payload: RegisterRequest, db: AsyncSession = Depends(get_db)) -> TokenOut:
+    if not settings.allow_registration:
+        raise HTTPException(403, "Hệ thống đang tắt đăng ký tài khoản mới")
     email = payload.email.lower()
-    if await db.scalar(select(User).where(User.email == email)):
+    if await db.scalar(select(User.id).where(User.email == email)):
         raise HTTPException(409, "Email đã tồn tại")
-    user = User(email=email, full_name=payload.full_name.strip(), password_hash=hash_password(payload.password))
+    user = User(
+        email=email, full_name=payload.full_name, password_hash=hash_password(payload.password)
+    )
     db.add(user)
-    await db.flush()
-    db.add(Activity(owner_id=user.id, action="user_registered", detail={}))
-    await db.commit()
-    await db.refresh(user)
-    return TokenOut(access_token=create_token(user.id), user=UserOut.model_validate(user))
+    try:
+        await db.flush()
+        db.add(Activity(owner_id=user.id, action="user_registered", detail={}))
+        await db.commit()
+    except IntegrityError:
+        await db.rollback()
+        raise HTTPException(409, "Email đã tồn tại") from None
+    return TokenOut(access_token=create_token(user), user=UserOut.model_validate(user))
 
 
 @app.post("/api/v1/auth/login", response_model=TokenOut)
 async def login(payload: LoginRequest, db: AsyncSession = Depends(get_db)) -> TokenOut:
-    user = await db.scalar(select(User).where(User.email == payload.email.lower()))
-    if not user or not verify_password(payload.password, user.password_hash):
-        raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Email hoặc mật khẩu không đúng")
-    return TokenOut(access_token=create_token(user.id), user=UserOut.model_validate(user))
+    email = payload.email.lower()
+    if wait := failed_logins.retry_after(email):
+        raise HTTPException(
+            429,
+            "Đăng nhập sai quá nhiều lần. Hãy thử lại sau ít phút.",
+            headers={"Retry-After": str(wait)},
+        )
+    user = await db.scalar(select(User).where(User.email == email))
+    if not verify_password(payload.password, user.password_hash if user else None) or not user:
+        failed_logins.record_failure(email)
+        raise HTTPException(401, "Email hoặc mật khẩu không đúng")
+    failed_logins.reset(email)
+    return TokenOut(access_token=create_token(user), user=UserOut.model_validate(user))
+
+
+@app.post("/api/v1/auth/logout", status_code=204)
+async def logout(user: User = Depends(current_user), db: AsyncSession = Depends(get_db)) -> None:
+    # Revokes every token of this user, on every device.
+    user.token_version += 1
+    await db.commit()
 
 
 @app.get("/api/v1/auth/me", response_model=UserOut)
@@ -75,111 +209,309 @@ async def me(user: User = Depends(current_user)) -> User:
     return user
 
 
+async def pages_used_today(db: AsyncSession, user: User) -> int:
+    since = now() - DAY
+    used = await db.scalar(
+        select(func.coalesce(func.sum(Document.page_count), 0)).where(
+            Document.owner_id == user.id,
+            or_(
+                Document.textract_started_at >= since,
+                (Document.status == DocumentStatus.UPLOADED) & (Document.created_at >= since),
+            ),
+        )
+    )
+    return int(used or 0)
+
+
+async def check_page_budget(db: AsyncSession, user: User, pages: int) -> None:
+    pending = await db.scalar(
+        select(func.count())
+        .select_from(Document)
+        .where(Document.owner_id == user.id, Document.status.in_(PENDING_STATUSES))
+    )
+    if (pending or 0) >= settings.max_pending_documents_per_user:
+        raise HTTPException(
+            429, "Bạn đang có nhiều tài liệu chờ xử lý. Hãy đợi chúng xong rồi tải tiếp."
+        )
+    if settings.daily_page_quota:
+        used = await pages_used_today(db, user)
+        if used + pages > settings.daily_page_quota:
+            raise HTTPException(
+                429,
+                f"Vượt hạn mức {settings.daily_page_quota} trang mỗi 24 giờ "
+                f"(đã dùng {used} trang). Hãy thử lại sau.",
+            )
+
+
+def textract_failure(exc: Exception) -> tuple[int, str]:
+    code = exc.response.get("Error", {}).get("Code") if isinstance(exc, ClientError) else None
+    if code in BAD_DOCUMENT_ERRORS:
+        return 422, BAD_DOCUMENT_ERRORS[code]
+    logger.error("Starting Textract failed: %s", exc, exc_info=exc)
+    return 502, "Không thể khởi chạy Textract. Hãy thử xử lý lại sau."
+
+
+async def start_textract(db: AsyncSession, document: Document) -> None:
+    """Start a new Textract job for the document and commit. Raises HTTPException on failure."""
+    try:
+        job_id = await asyncio.to_thread(
+            aws.start_analysis, document.s3_key, uuid.uuid4().hex, document.id.hex
+        )
+    except START_ERRORS as exc:
+        status, message = textract_failure(exc)
+        document.status = DocumentStatus.FAILED
+        document.error_message = message
+        await db.commit()
+        raise HTTPException(status, message) from None
+    document.textract_job_id = job_id
+    document.status = DocumentStatus.TEXTRACT_SUBMITTED
+    document.textract_started_at = now()
+    document.processing_started_at = document.heartbeat_at = None
+    document.error_message = None
+    await db.commit()
+    # updated_at is set by the database; load it for the response.
+    await db.refresh(document)
+
+
 @app.post("/api/v1/documents", response_model=DocumentOut, status_code=202)
 async def upload_document(
-    file: UploadFile = File(...), title: str = Form(..., min_length=2, max_length=255),
+    file: UploadFile = File(...),
+    title: str = Form(..., min_length=2, max_length=255),
     matter_code: str | None = Form(default=None, max_length=120),
-    user: User = Depends(current_user), db: AsyncSession = Depends(get_db),
-) -> Document:
-    content_type = (file.content_type or "").lower()
-    if content_type not in ALLOWED_TYPES:
-        raise HTTPException(415, "Chỉ hỗ trợ PDF, PNG, JPEG và TIFF")
-    filename = Path(file.filename or f"document{ALLOWED_TYPES[content_type]}").name
-    document_id = uuid.uuid4()
-    prefix = f"{settings.s3_prefix}/users/{user.id}/documents/{document_id}"
-    s3_key = f"{prefix}/raw/{filename}"
-    limit, size, temp_path = settings.max_upload_mb * 1024 * 1024, 0, ""
-    try:
-        with tempfile.NamedTemporaryFile(suffix=ALLOWED_TYPES[content_type], delete=False) as temp:
-            temp_path = temp.name
+    user: User = Depends(current_user),
+    db: AsyncSession = Depends(get_db),
+) -> DocumentOut:
+    # End the transaction opened by the authentication lookup before the slow file work.
+    await db.commit()
+    title = title.strip()
+    if len(title) < 2:
+        raise HTTPException(422, "Tiêu đề cần ít nhất 2 ký tự")
+    matter = (matter_code or "").strip() or None
+    with tempfile.TemporaryDirectory() as folder:
+        path = Path(folder) / "upload"
+        size = 0
+        with path.open("wb") as target:
             while chunk := await file.read(1024 * 1024):
                 size += len(chunk)
-                if size > limit:
+                if size > settings.max_upload_bytes:
                     raise HTTPException(413, f"Tệp vượt quá {settings.max_upload_mb} MB")
-                temp.write(chunk)
+                target.write(chunk)
+        await file.close()
         if size == 0:
             raise HTTPException(400, "Tệp rỗng")
-        with open(temp_path, "rb") as source:
-            await asyncio.to_thread(aws.put_file, source, s3_key, content_type)
-    finally:
-        if temp_path:
-            Path(temp_path).unlink(missing_ok=True)
-        await file.close()
+        try:
+            checked = await asyncio.to_thread(check_file, path, size, settings.max_document_pages)
+        except UploadRejected as exc:
+            raise HTTPException(exc.status_code, str(exc)) from None
 
-    document = Document(
-        id=document_id, owner_id=user.id, matter_code=matter_code.strip() if matter_code else None,
-        title=title.strip(), filename=filename, content_type=content_type,
-        size_bytes=size, s3_key=s3_key, status=DocumentStatus.UPLOADED,
-    )
-    db.add(document)
-    await db.commit()
-    try:
-        document.textract_job_id = await asyncio.to_thread(
-            aws.start_analysis, s3_key, document_id.hex, document_id.hex,
+        # Lock the user row so parallel uploads cannot both slip under the quota.
+        await db.execute(select(User.id).where(User.id == user.id).with_for_update())
+        await check_page_budget(db, user, checked.page_count)
+        document_id = uuid.uuid4()
+        filename = clean_filename(file.filename, checked.extension)
+        document = Document(
+            id=document_id,
+            owner_id=user.id,
+            matter_code=matter,
+            title=title,
+            filename=filename,
+            content_type=checked.content_type,
+            size_bytes=size,
+            page_count=checked.page_count,
+            s3_key=f"{settings.s3_prefix}/users/{user.id}/documents/{document_id}/raw/source{checked.extension}",
+            status=DocumentStatus.UPLOADED,
         )
-        document.status = DocumentStatus.TEXTRACT_SUBMITTED
-        db.add(Activity(owner_id=user.id, action="document_uploaded", detail={"document_id": str(document_id), "filename": filename}))
+        db.add(document)
         await db.commit()
-        await db.refresh(document)
-        return document
-    except Exception as exc:
-        document.status = DocumentStatus.FAILED
-        document.error_message = str(exc)[:4000]
-        await db.commit()
-        raise HTTPException(502, f"Không thể khởi chạy Textract: {exc}")
+
+        try:
+            with path.open("rb") as source:
+                await asyncio.to_thread(aws.put_file, source, document.s3_key, checked.content_type)
+        except UPSTREAM_ERRORS as exc:
+            document.status = DocumentStatus.FAILED
+            document.error_message = "Không lưu được tệp lên S3. Hãy xoá và tải lại."
+            await db.commit()
+            raise upstream_unavailable(exc, "S3 upload") from None
+
+    db.add(
+        Activity(
+            owner_id=user.id,
+            action="document_uploaded",
+            detail={"document_id": str(document_id), "filename": filename},
+        )
+    )
+    await start_textract(db, document)
+    return document_out(document)
 
 
 @app.get("/api/v1/documents", response_model=list[DocumentOut])
-async def list_documents(user: User = Depends(current_user), db: AsyncSession = Depends(get_db)) -> list[Document]:
-    return list((await db.scalars(
+async def list_documents(
+    user: User = Depends(current_user), db: AsyncSession = Depends(get_db)
+) -> list[DocumentOut]:
+    documents = await db.scalars(
         select(Document).where(Document.owner_id == user.id).order_by(Document.created_at.desc())
-    )).all())
-
-
-@app.get("/api/v1/documents/{document_id}/download")
-async def download_url(document_id: uuid.UUID, user: User = Depends(current_user), db: AsyncSession = Depends(get_db)) -> dict[str, str]:
-    document = await db.scalar(select(Document).where(Document.id == document_id, Document.owner_id == user.id))
-    if not document:
-        raise HTTPException(404, "Không tìm thấy tài liệu")
-    url = await asyncio.to_thread(
-        aws.s3.generate_presigned_url, "get_object",
-        Params={"Bucket": settings.s3_bucket, "Key": document.s3_key}, ExpiresIn=300,
     )
-    return {"url": url}
+    return [document_out(document) for document in documents]
+
+
+@app.get("/api/v1/documents/{document_id}/download", response_model=LinkOut)
+async def download_url(
+    document_id: uuid.UUID,
+    inline: bool = False,
+    user: User = Depends(current_user),
+    db: AsyncSession = Depends(get_db),
+) -> LinkOut:
+    document = await owned_document(db, user, document_id)
+    if document.status == DocumentStatus.UPLOADED:
+        raise HTTPException(409, "Tệp đang được tải lên")
+    try:
+        url = await asyncio.to_thread(
+            aws.presigned_url, document.s3_key, document.filename, document.content_type, inline
+        )
+    except UPSTREAM_ERRORS as exc:
+        raise upstream_unavailable(exc, "Presigning download") from None
+    return LinkOut(url=url)
+
+
+@app.get("/api/v1/documents/{document_id}/pages/{page}", response_model=LinkOut)
+async def page_image_url(
+    document_id: uuid.UUID,
+    page: int,
+    user: User = Depends(current_user),
+    db: AsyncSession = Depends(get_db),
+) -> LinkOut:
+    document = await owned_document(db, user, document_id)
+    if document.status != DocumentStatus.READY:
+        raise HTTPException(409, "Tài liệu chưa sẵn sàng")
+    if not 1 <= page <= (document.page_count or 0):
+        raise HTTPException(404, "Không có trang này")
+    key = f"{prefix_of(document)}/pages/{page}.jpg"
+    try:
+        url = await asyncio.to_thread(
+            aws.presigned_url,
+            key,
+            f"{Path(document.filename).stem}-trang-{page}.jpg",
+            "image/jpeg",
+            True,
+        )
+    except UPSTREAM_ERRORS as exc:
+        raise upstream_unavailable(exc, "Presigning page image") from None
+    return LinkOut(url=url)
+
+
+@app.post("/api/v1/documents/{document_id}/reprocess", response_model=DocumentOut, status_code=202)
+async def reprocess_document(
+    document_id: uuid.UUID, user: User = Depends(current_user), db: AsyncSession = Depends(get_db)
+) -> DocumentOut:
+    await db.execute(select(User.id).where(User.id == user.id).with_for_update())
+    document = await owned_document(db, user, document_id, lock=True)
+    if is_locked(document) or document.status == DocumentStatus.TEXTRACT_SUBMITTED:
+        raise HTTPException(409, "Tài liệu đang được xử lý")
+    if document.status == DocumentStatus.UPLOADED:
+        raise HTTPException(409, "Tệp gốc chưa được lưu đầy đủ; hãy xoá và tải lại")
+    if settings.daily_page_quota:
+        used = await pages_used_today(db, user)
+        if used + (document.page_count or 1) > settings.daily_page_quota:
+            raise HTTPException(429, f"Vượt hạn mức {settings.daily_page_quota} trang mỗi 24 giờ")
+    db.add(
+        Activity(
+            owner_id=user.id,
+            action="document_reprocessed",
+            detail={"document_id": str(document_id)},
+        )
+    )
+    await start_textract(db, document)
+    return document_out(document)
 
 
 @app.delete("/api/v1/documents/{document_id}", status_code=204)
-async def delete_document(document_id: uuid.UUID, user: User = Depends(current_user), db: AsyncSession = Depends(get_db)) -> None:
-    document = await db.scalar(select(Document).where(Document.id == document_id, Document.owner_id == user.id))
-    if not document:
-        raise HTTPException(404, "Không tìm thấy tài liệu")
-    prefix = document.s3_key.rsplit("/raw/", 1)[0]
-    await asyncio.to_thread(vector_store.delete_document, str(user.id), str(document.id))
-    await asyncio.to_thread(aws.delete_prefix, prefix)
+async def delete_document(
+    document_id: uuid.UUID, user: User = Depends(current_user), db: AsyncSession = Depends(get_db)
+) -> None:
+    document = await owned_document(db, user, document_id, lock=True)
+    if is_locked(document):
+        raise HTTPException(409, "Tài liệu đang được xử lý; hãy xoá sau khi xử lý xong")
+    try:
+        await asyncio.to_thread(vector_store.delete_document, str(user.id), str(document.id))
+        await asyncio.to_thread(aws.delete_prefix, prefix_of(document))
+    except UPSTREAM_ERRORS as exc:
+        raise upstream_unavailable(exc, "Deleting document data") from None
     filename = document.filename
     await db.delete(document)
-    db.add(Activity(owner_id=user.id, action="document_deleted", detail={"document_id": str(document_id), "filename": filename}))
+    db.add(
+        Activity(
+            owner_id=user.id,
+            action="document_deleted",
+            detail={"document_id": str(document_id), "filename": filename},
+        )
+    )
     await db.commit()
 
 
 @app.post("/api/v1/query", response_model=AskResponse)
-async def ask(payload: AskRequest, user: User = Depends(current_user), db: AsyncSession = Depends(get_db)) -> AskResponse:
-    clauses: list[dict] = []
+async def ask(
+    payload: AskRequest, user: User = Depends(current_user), db: AsyncSession = Depends(get_db)
+) -> AskResponse:
+    if settings.daily_query_quota:
+        asked = await db.scalar(
+            select(func.count())
+            .select_from(QueryLog)
+            .where(QueryLog.owner_id == user.id, QueryLog.created_at >= now() - DAY)
+        )
+        if (asked or 0) >= settings.daily_query_quota:
+            raise HTTPException(
+                429, f"Vượt hạn mức {settings.daily_query_quota} câu hỏi mỗi 24 giờ"
+            )
+    clauses: list[dict[str, Any]] = []
     if payload.matter_code:
         clauses.append({"matter_code": {"$eq": payload.matter_code}})
     if payload.document_ids:
-        allowed = set((await db.scalars(select(Document.id).where(
-            Document.owner_id == user.id, Document.status == DocumentStatus.READY,
-            Document.id.in_(payload.document_ids),
-        ))).all())
-        if len(allowed) != len(set(payload.document_ids)):
-            raise HTTPException(400, "Có tài liệu không tồn tại, chưa sẵn sàng hoặc không thuộc tài khoản")
-        clauses.append({"document_id": {"$in": [str(item) for item in allowed]}})
+        wanted = set(payload.document_ids)
+        allowed = set(
+            (
+                await db.scalars(
+                    select(Document.id).where(
+                        Document.owner_id == user.id,
+                        Document.status == DocumentStatus.READY,
+                        Document.id.in_(wanted),
+                    )
+                )
+            ).all()
+        )
+        if allowed != wanted:
+            raise HTTPException(
+                400, "Có tài liệu không tồn tại, chưa sẵn sàng hoặc không thuộc tài khoản"
+            )
+        clauses.append({"document_id": {"$in": sorted(str(item) for item in allowed)}})
     filter_ = clauses[0] if len(clauses) == 1 else {"$and": clauses} if clauses else None
-    vector = (await asyncio.to_thread(embeddings, [payload.question]))[0]
-    matches = await asyncio.to_thread(vector_store.query, str(user.id), vector, payload.top_k, filter_)
-    answer, citations = await asyncio.to_thread(answer_with_visuals, payload.question, matches)
-    db.add(QueryLog(owner_id=user.id, question=payload.question, answer=answer, matter_code=payload.matter_code, citations=citations))
+    # Release the connection before the slow model calls.
+    await db.commit()
+    try:
+        vector = (await asyncio.to_thread(embeddings, [payload.question]))[0]
+        matches = await asyncio.to_thread(
+            vector_store.query, str(user.id), vector, payload.top_k, filter_
+        )
+        answer, citations = await asyncio.to_thread(answer_with_visuals, payload.question, matches)
+    except PipelineError as exc:
+        raise HTTPException(422, str(exc)) from None
+    except UPSTREAM_ERRORS as exc:
+        raise upstream_unavailable(exc, "Answering a question") from None
+    db.add(
+        QueryLog(
+            owner_id=user.id,
+            question=payload.question,
+            answer=answer,
+            matter_code=payload.matter_code,
+            citations=citations,
+        )
+    )
     db.add(Activity(owner_id=user.id, action="query_created", detail={"sources": len(citations)}))
     await db.commit()
-    return AskResponse(answer=answer, citations=citations)
+    return AskResponse.model_validate({"answer": answer, "citations": citations})
+
+
+@app.get("/api/v1/documents/{document_id}", response_model=DocumentOut)
+async def get_document(
+    document_id: uuid.UUID, user: User = Depends(current_user), db: AsyncSession = Depends(get_db)
+) -> DocumentOut:
+    return document_out(await owned_document(db, user, document_id))

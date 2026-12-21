@@ -1,2 +1,1 @@
 """LegalSight VAG backend."""
-
