@@ -96,9 +96,10 @@ def providers(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
 @pytest.fixture
 async def client(clean_database: None, providers: dict[str, Any]) -> AsyncIterator[AsyncClient]:
     from app.main import app
-    from app.security import failed_logins
+    from app.security import failed_logins, failed_logins_per_ip, registrations
 
-    failed_logins._attempts.clear()
+    for limiter in (failed_logins, failed_logins_per_ip, registrations):
+        limiter._attempts.clear()
     transport = ASGITransport(app=app)
     async with AsyncClient(transport=transport, base_url="http://testserver") as http:
         yield http

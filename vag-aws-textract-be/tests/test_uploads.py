@@ -71,7 +71,9 @@ def test_unknown_type_is_rejected(tmp_path: Path) -> None:
 @pytest.mark.parametrize(
     ("name", "expected"),
     [
-        ("../../etc/passwd", "passwd"),
+        ("../../etc/passwd", "passwd.pdf"),
+        ("evil.html", "evil.pdf"),
+        ('a"b\\c.pdf', "c.pdf"),
         ("C:\\Users\\a\\Nghị định.pdf", "Nghị định.pdf"),
         ("bad\x00name\n.pdf", "badname.pdf"),
         ("", "document.pdf"),
@@ -97,3 +99,15 @@ def test_every_tiff_frame_is_size_checked(tmp_path: Path) -> None:
     frames[0].save(output, format="TIFF", save_all=True, append_images=frames[1:])
     with pytest.raises(UploadRejected, match="điểm ảnh"):
         check_file(*write(tmp_path, output.getvalue()), max_pages=10)
+
+
+def test_image_with_pdf_marker_inside_is_still_an_image() -> None:
+    data = samples.image("PNG")
+    assert sniff(data[:16] + b"%PDF-1.7" + data[16:1024]) == "image/png"
+
+
+def test_tiff_frames_stop_counting_past_the_limit(tmp_path: Path) -> None:
+    path, size = write(tmp_path, samples.image("TIFF", size=(8, 8), frames=40))
+    with pytest.raises(UploadRejected) as error:
+        check_file(path, size, max_pages=5)
+    assert error.value.status_code == 400 or "trang" in str(error.value)
