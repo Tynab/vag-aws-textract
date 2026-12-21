@@ -3,19 +3,25 @@ plus the answer step that sends the retrieved text and page images to the vision
 
 import asyncio
 import base64
+import contextlib
 import enum
-import json
+import functools
 import logging
 import tempfile
 import uuid
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from io import BytesIO
 from pathlib import Path
 from typing import Any
 
+import openai
 import pymupdf
+from botocore.exceptions import ClientError, ConnectTimeoutError, ReadTimeoutError
+from botocore.exceptions import ConnectionError as BotoConnectionError
 from openai import OpenAI
 from PIL import Image, ImageOps
+from pinecone.exceptions import PineconeApiException
 from sqlalchemy import select
 
 from app.aws_services import JOB_PARTIAL, TextractJobError, aws
@@ -33,9 +39,10 @@ openai_client = OpenAI(
 )
 
 GENERIC_FAILURE = "Lỗi hệ thống khi xử lý tài liệu. Hãy thử xử lý lại sau."
-TOO_MANY_ATTEMPTS = "Tài liệu làm gián đoạn bộ xử lý nhiều lần nên đã dừng. Hãy thử tệp nhỏ hơn."
+TOO_MANY_ATTEMPTS = (
+    "Đã thử xử lý tài liệu nhiều lần mà không xong. Hãy thử lại sau hoặc dùng tệp nhỏ hơn."
+)
 EMBEDDING_BATCH = 64
-MAX_ATTEMPTS = 3
 
 
 class PipelineError(RuntimeError):
@@ -47,8 +54,14 @@ class Outcome(enum.Enum):
     FAILED = "failed"
     # Another worker is processing the document right now; try again later.
     BUSY = "busy"
+    # A provider failed temporarily; the document waits and is tried again by a sweep.
+    RETRY = "retry"
     # Nothing to do: already ready or failed, deleted, or the job is not the current one.
     SKIPPED = "skipped"
+
+
+# How often a working worker proves it is alive (well inside processing_stale_minutes).
+HEARTBEAT_SECONDS = 30
 
 
 def now() -> datetime:
@@ -64,6 +77,39 @@ def is_stale(document: Document) -> bool:
     return beat is None or beat < stale_before()
 
 
+_THROTTLING_CODES = {
+    "ThrottlingException",
+    "ProvisionedThroughputExceededException",
+    "LimitExceededException",
+    "SlowDown",
+    "RequestTimeout",
+    "InternalError",
+    "InternalServerError",
+    "ServiceUnavailable",
+}
+
+
+def is_retryable(exc: BaseException) -> bool:
+    """Temporary provider trouble (timeouts, throttling, 5xx), worth another try later."""
+    if isinstance(
+        exc,
+        openai.APITimeoutError | openai.APIConnectionError | openai.RateLimitError,
+    ):
+        return True
+    if isinstance(exc, openai.APIStatusError):
+        return exc.status_code >= 500
+    if isinstance(exc, ClientError):
+        error = exc.response.get("Error", {})
+        status = exc.response.get("ResponseMetadata", {}).get("HTTPStatusCode", 0)
+        return error.get("Code") in _THROTTLING_CODES or status >= 500
+    if isinstance(exc, BotoConnectionError | ReadTimeoutError | ConnectTimeoutError):
+        return True
+    if isinstance(exc, PineconeApiException):
+        status = getattr(exc, "status_code", 0) or 0
+        return status == 429 or status >= 500
+    return isinstance(exc, ConnectionError | TimeoutError)
+
+
 def chunk_text(text: str, size: int = 2200, overlap: int = 300) -> list[str]:
     if overlap >= size:
         raise ValueError("overlap must be smaller than size")
@@ -74,7 +120,10 @@ def chunk_text(text: str, size: int = 2200, overlap: int = 300) -> list[str]:
     while start < len(text):
         end = min(len(text), start + size)
         if end < len(text):
+            # End at a line break, else at a space, rather than in the middle of a word.
             split = text.rfind("\n", start, end)
+            if split <= start + size // 2:
+                split = text.rfind(" ", start, end)
             if split > start + size // 2:
                 end = split
         if chunk := text[start:end].strip():
@@ -82,6 +131,10 @@ def chunk_text(text: str, size: int = 2200, overlap: int = 300) -> list[str]:
         if end == len(text):
             break
         start = max(start + 1, end - overlap)
+        # Start the overlap at a word boundary rather than in the middle of a word.
+        boundary = text.find(" ", start, end)
+        if boundary != -1 and boundary + 1 < end:
+            start = boundary + 1
     return chunks
 
 
@@ -139,8 +192,22 @@ def embeddings(texts: list[str]) -> list[list[float]]:
     return output
 
 
-def _still_ours(document: Document | None, claim: "_Claim") -> bool:
-    # processing_started_at doubles as the claim token: a takeover sets a new value.
+class _Claim:
+    def __init__(self, document: Document) -> None:
+        self.job_id = document.textract_job_id or ""
+        # processing_started_at doubles as the claim token: a takeover sets a new value.
+        self.started = document.processing_started_at
+        self.attempts = document.attempts
+        self.s3_key = document.s3_key
+        self.prefix = document.s3_key.rsplit("/raw/", 1)[0]
+        self.owner_id = document.owner_id
+        self.title = document.title
+        self.matter_code = document.matter_code
+        self.content_type = document.content_type
+        self.lost = False
+
+
+def _still_ours(document: Document | None, claim: _Claim) -> bool:
     return (
         document is not None
         and document.status in WORKING_STATUSES
@@ -149,14 +216,16 @@ def _still_ours(document: Document | None, claim: "_Claim") -> bool:
     )
 
 
+async def _locked(db: Any, document_id: uuid.UUID) -> Document | None:
+    return await db.scalar(select(Document).where(Document.id == document_id).with_for_update())
+
+
 async def heartbeat(
-    document_id: uuid.UUID, claim: "_Claim", status: DocumentStatus | None = None
+    document_id: uuid.UUID, claim: _Claim, status: DocumentStatus | None = None
 ) -> bool:
     """Record progress. Returns False if the document was deleted or taken over."""
     async with SessionLocal() as db:
-        document = await db.scalar(
-            select(Document).where(Document.id == document_id).with_for_update()
-        )
+        document = await _locked(db, document_id)
         if document is None or not _still_ours(document, claim):
             return False
         document.heartbeat_at = now()
@@ -166,19 +235,34 @@ async def heartbeat(
         return True
 
 
-async def mark_failed(document_id: uuid.UUID, message: str, job_id: str | None = None) -> None:
+async def mark_failed(
+    document_id: uuid.UUID,
+    message: str,
+    job_id: str | None = None,
+    claim: _Claim | None = None,
+    keep_job: bool = False,
+) -> bool:
+    """Mark the document failed, unless a newer job or another worker owns it.
+
+    keep_job says that the Textract job itself succeeded, so a reprocess may index its
+    result again instead of paying for a new job.
+    """
     async with SessionLocal() as db:
-        document = await db.scalar(
-            select(Document).where(Document.id == document_id).with_for_update()
-        )
-        if document is None or document.status == DocumentStatus.READY:
-            return
+        document = await _locked(db, document_id)
+        if document is None or document.status in {DocumentStatus.READY, DocumentStatus.DELETING}:
+            return False
         if job_id is not None and document.textract_job_id != job_id:
-            return  # A newer job replaced this one.
+            return False  # A newer job replaced this one.
+        if claim is not None and not _still_ours(document, claim):
+            return False  # Another worker took the document over.
+        if claim is None and document.status in WORKING_STATUSES and not is_stale(document):
+            return False  # A worker is indexing it right now; let that worker decide.
         document.status = DocumentStatus.FAILED
         document.error_message = message[:1000]
         document.processing_started_at = None
         document.heartbeat_at = None
+        if not keep_job:
+            document.textract_started_at = None
         db.add(
             Activity(
                 owner_id=document.owner_id,
@@ -187,24 +271,27 @@ async def mark_failed(document_id: uuid.UUID, message: str, job_id: str | None =
             )
         )
         await db.commit()
+        return True
 
 
-class _Claim:
-    def __init__(self, document: Document) -> None:
-        self.job_id = document.textract_job_id or ""
-        self.started = document.processing_started_at
-        self.s3_key = document.s3_key
-        self.owner_id = document.owner_id
-        self.title = document.title
-        self.matter_code = document.matter_code
-        self.content_type = document.content_type
+async def release(document_id: uuid.UUID, claim: _Claim, delay: float, refund: bool) -> None:
+    """Hand the document back to the queue, to be picked up after `delay` seconds."""
+    async with SessionLocal() as db:
+        document = await _locked(db, document_id)
+        if document is None or not _still_ours(document, claim):
+            return
+        document.status = DocumentStatus.TEXTRACT_SUBMITTED
+        document.processing_started_at = None
+        # For a waiting job, heartbeat_at is when a sweep may look at it next.
+        document.heartbeat_at = now() + timedelta(seconds=delay)
+        if refund:
+            document.attempts = max(0, document.attempts - 1)
+        await db.commit()
 
 
 async def _claim(document_id: uuid.UUID, job_id: str | None) -> _Claim | Outcome:
     async with SessionLocal() as db:
-        document = await db.scalar(
-            select(Document).where(Document.id == document_id).with_for_update()
-        )
+        document = await _locked(db, document_id)
         if document is None or not document.textract_job_id:
             return Outcome.SKIPPED
         if job_id is not None and document.textract_job_id != job_id:
@@ -217,66 +304,95 @@ async def _claim(document_id: uuid.UUID, job_id: str | None) -> _Claim | Outcome
             logger.warning("Taking over stale document %s (%s)", document.id, document.status)
         current_job = document.textract_job_id
         claim: _Claim | None = None
-        if document.attempts < MAX_ATTEMPTS:
+        if document.attempts < settings.max_processing_attempts:
             document.attempts += 1
             document.status = DocumentStatus.TEXTRACT_PROCESSING
             document.processing_started_at = document.heartbeat_at = now()
             claim = _Claim(document)
         await db.commit()
     if claim is None:
-        logger.error("Document %s failed %s times; giving up", document_id, MAX_ATTEMPTS)
-        await mark_failed(document_id, TOO_MANY_ATTEMPTS, current_job)
+        logger.error("Document %s used all its processing attempts; giving up", document_id)
+        await mark_failed(document_id, TOO_MANY_ATTEMPTS, current_job, keep_job=True)
         return Outcome.FAILED
     return claim
 
 
-async def _index(document_id: uuid.UUID, claim: _Claim) -> bool:
-    result = await asyncio.to_thread(aws.analysis_result, claim.job_id)
-    page_text = extract_pages(result)
-    prefix = claim.s3_key.rsplit("/raw/", 1)[0]
-    await asyncio.to_thread(
-        aws.put_bytes,
-        json.dumps(result, ensure_ascii=False, default=str).encode(),
-        f"{prefix}/textract/result.json",
-        "application/json",
-    )
-    if not await heartbeat(document_id, claim):
-        return False
+async def _remove_leftovers(claim: _Claim, document_id: uuid.UUID) -> None:
+    """The document was deleted while we worked: remove what we wrote after the delete."""
+    async with SessionLocal() as db:
+        document = await db.get(Document, document_id)
+        # A row in "deleting" is going away too; clean up after ourselves all the same.
+        if document is not None and document.status != DocumentStatus.DELETING:
+            return
+    try:
+        await asyncio.to_thread(vector_store.delete_document, str(claim.owner_id), str(document_id))
+        await asyncio.to_thread(aws.delete_prefix, claim.prefix)
+    except Exception:
+        logger.exception("Could not clean up deleted document %s", document_id)
 
-    records: list[tuple[int, int, str]] = []
-    for page, text in page_text.items():
-        records.extend((page, index, chunk) for index, chunk in enumerate(chunk_text(text)))
+
+def _chunk_pages(page_text: dict[int, str]) -> list[tuple[int, int, str]]:
+    return [
+        (page, index, chunk)
+        for page, text in page_text.items()
+        for index, chunk in enumerate(chunk_text(text))
+    ]
+
+
+async def _blocking[T](function: Callable[..., T], *args: Any) -> T:
+    """Run blocking work in a thread that a cancel waits for.
+
+    A thread cannot be stopped. When the task is cancelled (claim lost, worker stopping),
+    wait for the thread to end first, so that clean-up and hand-back run after its writes
+    rather than racing them.
+    """
+    future = asyncio.get_running_loop().run_in_executor(None, functools.partial(function, *args))
+    try:
+        return await asyncio.shield(future)
+    except asyncio.CancelledError:
+        with contextlib.suppress(Exception):
+            await future
+        raise
+
+
+async def _index(document_id: uuid.UUID, claim: _Claim) -> bool:
+    with tempfile.TemporaryDirectory() as folder:
+        raw_path = str(Path(folder) / "result.jsonl.gz")
+        result = await _blocking(aws.analysis_result, claim.job_id, raw_path)
+        await _blocking(
+            aws.upload_path,
+            raw_path,
+            f"{claim.prefix}/textract/result.jsonl.gz",
+            "application/gzip",
+        )
+    page_text = await _blocking(extract_pages, result)
+    job_status = result.get("JobStatus")
+    metadata_pages = (result.get("DocumentMetadata") or {}).get("Pages")
+    del result  # The blocks are no longer needed; free them before rendering.
+
+    records: list[tuple[int, int, str]] = await _blocking(_chunk_pages, page_text)
     if not records:
         raise PipelineError("Textract không nhận dạng được chữ nào trong tài liệu.")
 
     page_keys: dict[int, str] = {}
     with tempfile.TemporaryDirectory() as folder:
         source = Path(folder) / "source"
-        await asyncio.to_thread(aws.download_to, claim.s3_key, str(source))
-        renderer = await asyncio.to_thread(PageRenderer, source, claim.content_type)
+        await _blocking(aws.download_to, claim.s3_key, str(source))
+        renderer = await _blocking(PageRenderer, source, claim.content_type)
         rendered_pages = renderer.count
         try:
             for index in range(renderer.count):
-                image = await asyncio.to_thread(renderer.render, index)
-                key = f"{prefix}/pages/{index + 1}.jpg"
-                await asyncio.to_thread(aws.put_bytes, image, key, "image/jpeg")
+                image = await _blocking(renderer.render, index)
+                key = f"{claim.prefix}/pages/{index + 1}.jpg"
+                await _blocking(aws.put_bytes, image, key, "image/jpeg")
                 page_keys[index + 1] = key
-                if index % 10 == 9 and not await heartbeat(document_id, claim):
-                    return False
         finally:
             renderer.close()
 
     if not await heartbeat(document_id, claim, DocumentStatus.INDEXING):
         return False
-    vectors: list[list[float]] = []
     texts = [record[2] for record in records]
-    for offset in range(0, len(texts), EMBEDDING_BATCH):
-        vectors.extend(
-            await asyncio.to_thread(embeddings, texts[offset : offset + EMBEDDING_BATCH])
-        )
-        if not await heartbeat(document_id, claim):
-            return False
-
+    vectors = await _blocking(embeddings, texts)
     payload = [
         {
             "id": f"{document_id}:{page}:{index}",
@@ -293,29 +409,18 @@ async def _index(document_id: uuid.UUID, claim: _Claim) -> bool:
         }
         for (page, index, text), vector in zip(records, vectors, strict=True)
     ]
-    namespace = str(claim.owner_id)
-    # Reprocessing can produce fewer chunks than before, so drop the old vectors first.
-    await asyncio.to_thread(vector_store.delete_document, namespace, str(document_id))
-    await asyncio.to_thread(vector_store.upsert, namespace, payload)
+    await _blocking(vector_store.replace_document, str(claim.owner_id), str(document_id), payload)
 
     async with SessionLocal() as db:
-        document = await db.scalar(
-            select(Document).where(Document.id == document_id).with_for_update()
-        )
-        if document is None:
-            # Deleted while we were indexing: remove what we just wrote.
-            await asyncio.to_thread(vector_store.delete_document, namespace, str(document_id))
+        document = await _locked(db, document_id)
+        if document is None or not _still_ours(document, claim):
+            await db.rollback()
             return False
-        if not _still_ours(document, claim):
-            return False
-        pages = result.get("DocumentMetadata", {}).get("Pages")
         document.status = DocumentStatus.READY
-        document.page_count = int(pages or rendered_pages or len(page_text))
+        document.page_count = int(metadata_pages or rendered_pages or len(page_text))
         document.chunk_count = len(records)
         document.error_message = (
-            "Textract chỉ đọc được một phần tài liệu."
-            if result.get("JobStatus") == JOB_PARTIAL
-            else None
+            "Textract chỉ đọc được một phần tài liệu." if job_status == JOB_PARTIAL else None
         )
         document.processing_started_at = document.heartbeat_at = None
         document.attempts = 0
@@ -330,24 +435,62 @@ async def _index(document_id: uuid.UUID, claim: _Claim) -> bool:
     return True
 
 
+async def _keep_alive(document_id: uuid.UUID, claim: _Claim, work: asyncio.Task[bool]) -> None:
+    """Refresh the heartbeat while `work` runs; stop the work if the claim is lost."""
+    while not work.done():
+        await asyncio.sleep(HEARTBEAT_SECONDS)
+        try:
+            alive = await heartbeat(document_id, claim)
+        except Exception:
+            logger.warning("Heartbeat for %s failed; will retry", document_id, exc_info=True)
+            continue
+        if not alive:
+            claim.lost = True
+            work.cancel()
+            return
+
+
 async def process_document(document_id: uuid.UUID, job_id: str | None = None) -> Outcome:
     """Index a document whose Textract job finished. Failures are recorded on the document."""
     claim = await _claim(document_id, job_id)
     if isinstance(claim, Outcome):
         return claim
+    work = asyncio.create_task(_index(document_id, claim))
+    keeper = asyncio.create_task(_keep_alive(document_id, claim, work))
     try:
-        done = await _index(document_id, claim)
+        done = await work
+    except asyncio.CancelledError:
+        if claim.lost:
+            # Deleted or taken over while we worked; the new owner carries on.
+            await _remove_leftovers(claim, document_id)
+            return Outcome.SKIPPED
+        # The worker itself is stopping: hand the document back for the next worker.
+        await asyncio.shield(release(document_id, claim, delay=0, refund=True))
+        raise
     except PipelineError as exc:
-        await mark_failed(document_id, str(exc), claim.job_id)
+        await mark_failed(document_id, str(exc), claim.job_id, claim, keep_job=True)
         return Outcome.FAILED
     except TextractJobError as exc:
-        await mark_failed(document_id, f"Textract không đọc được tài liệu: {exc}", claim.job_id)
+        message = f"Textract không đọc được tài liệu: {exc}"
+        await mark_failed(document_id, message, claim.job_id, claim)
         return Outcome.FAILED
-    except Exception:
+    except Exception as exc:
+        if is_retryable(exc) and claim.attempts < settings.max_processing_attempts:
+            delay = min(1800, 60 * 2 ** (claim.attempts - 1))
+            logger.warning(
+                "Document %s hit a temporary error, retry in %ss: %s", document_id, delay, exc
+            )
+            await release(document_id, claim, delay=delay, refund=False)
+            return Outcome.RETRY
         logger.exception("Indexing document %s failed", document_id)
-        await mark_failed(document_id, GENERIC_FAILURE, claim.job_id)
+        await mark_failed(document_id, GENERIC_FAILURE, claim.job_id, claim, keep_job=True)
         return Outcome.FAILED
-    return Outcome.PROCESSED if done else Outcome.SKIPPED
+    finally:
+        keeper.cancel()
+    if not done:
+        await _remove_leftovers(claim, document_id)
+        return Outcome.SKIPPED
+    return Outcome.PROCESSED
 
 
 SYSTEM_PROMPT = (
