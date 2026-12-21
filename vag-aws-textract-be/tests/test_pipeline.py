@@ -198,3 +198,70 @@ def test_empty_model_output_is_an_error(monkeypatch: pytest.MonkeyPatch) -> None
 def test_no_match_answers_without_calling_the_model() -> None:
     answer, citations = answer_with_visuals("Câu hỏi?", [])
     assert citations == [] and "Không tìm thấy" in answer
+
+
+def test_merged_cells_label_every_row_they_cover() -> None:
+    def word(block_id: str, text: str) -> dict:
+        return {"Id": block_id, "BlockType": "WORD", "Text": text, "Page": 1}
+
+    def cell(block_id: str, row: int, column: int, words: list[str]) -> dict:
+        return {
+            "Id": block_id,
+            "BlockType": "CELL",
+            "Page": 1,
+            "RowIndex": row,
+            "ColumnIndex": column,
+            "Relationships": [{"Type": "CHILD", "Ids": words}] if words else [],
+        }
+
+    blocks = [
+        word("w1", "Điều 5"),
+        word("w2", "Khoản 1"),
+        word("w3", "Khoản 2"),
+        {
+            **line("L1", "Điều 5 Khoản 1", top=0.3),
+            "Relationships": [{"Type": "CHILD", "Ids": ["w1", "w2"]}],
+        },
+        {**line("L2", "Khoản 2", top=0.4), "Relationships": [{"Type": "CHILD", "Ids": ["w3"]}]},
+        layout("LT", "LAYOUT_TABLE", ["L1", "L2"]),
+        cell("c11", 1, 1, ["w1"]),
+        cell("c21", 2, 1, []),
+        cell("c12", 1, 2, ["w2"]),
+        cell("c22", 2, 2, ["w3"]),
+        {
+            "Id": "M",
+            "BlockType": "MERGED_CELL",
+            "Page": 1,
+            "Relationships": [{"Type": "CHILD", "Ids": ["c11", "c21"]}],
+        },
+        {
+            "Id": "TB",
+            "BlockType": "TABLE",
+            "Page": 1,
+            "Relationships": [
+                {"Type": "CHILD", "Ids": ["c11", "c12", "c21", "c22"]},
+                {"Type": "MERGED_CELL", "Ids": ["M"]},
+            ],
+        },
+    ]
+    assert extract_pages({"Blocks": blocks}) == {1: "Điều 5 | Khoản 1\nĐiều 5 | Khoản 2"}
+
+
+def test_headers_footers_and_page_numbers_are_left_out() -> None:
+    blocks = [
+        line("H", "CÔNG BÁO", top=0.02),
+        line("B", "Điều 1. Phạm vi điều chỉnh", top=0.2),
+        line("F", "Trang 3/10", top=0.97),
+        layout("LH", "LAYOUT_HEADER", ["H"]),
+        layout("LB", "LAYOUT_TEXT", ["B"]),
+        layout("LF", "LAYOUT_PAGE_NUMBER", ["F"]),
+    ]
+    assert extract_pages({"Blocks": blocks}) == {1: "Điều 1. Phạm vi điều chỉnh"}
+
+
+def test_chunk_overlap_starts_on_a_word() -> None:
+    text = " ".join(f"tu{i:03d}" for i in range(400))
+    chunks = chunk_text(text, size=500, overlap=80)
+    words = set(text.split())
+    for chunk in chunks:
+        assert chunk.split()[0] in words and chunk.split()[-1] in words
