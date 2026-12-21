@@ -1,0 +1,66 @@
+# Local stack: PostgreSQL, migrations, API, worker and web app.
+# AWS (S3 + Textract), OpenAI and Pinecone are real services configured in .env.
+x-backend: &backend
+  build: ./vag-aws-textract-be
+  env_file: .env
+  environment:
+    POSTGRES_USER: legal_vag
+    POSTGRES_DATABASE: legal_vag
+    POSTGRES_HOST: db
+    POSTGRES_PORT: "5432"
+    POSTGRES_SSLMODE: disable
+  restart: unless-stopped
+
+services:
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: legal_vag
+      POSTGRES_DB: legal_vag
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?}
+    volumes:
+      - db-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U legal_vag -d legal_vag"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    restart: unless-stopped
+
+  migrate:
+    <<: *backend
+    command: ["alembic", "upgrade", "head"]
+    restart: "no"
+    depends_on:
+      db:
+        condition: service_healthy
+
+  api:
+    <<: *backend
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+
+  worker:
+    <<: *backend
+    command: ["python", "-m", "app.worker"]
+    healthcheck:
+      disable: true
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+
+  web:
+    build: ./vag-aws-textract-fe
+    environment:
+      BACKEND_INTERNAL_URL: http://api:8000
+      MAX_UPLOAD_MB: ${MAX_UPLOAD_MB:-200}
+    ports:
+      - "${WEB_PORT:-3000}:3000"
+    depends_on:
+      api:
+        condition: service_healthy
+    restart: unless-stopped
+
+volumes:
+  db-data:
