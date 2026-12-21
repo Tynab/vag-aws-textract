@@ -55,11 +55,24 @@ services:
     environment:
       BACKEND_INTERNAL_URL: http://api:8000
       MAX_UPLOAD_MB: ${MAX_UPLOAD_MB:-200}
-    ports:
-      - "${WEB_PORT:-3000}:3000"
+      # Page images may only come from the bucket (see the README for names with dots).
+      PAGE_IMAGE_ORIGINS: ${PAGE_IMAGE_ORIGINS:-https://${S3_BUCKET}.s3.${AWS_REGION}.amazonaws.com}
     depends_on:
       api:
         condition: service_healthy
+    restart: unless-stopped
+
+  # The only published service: it sets X-Forwarded-For to the real client address.
+  edge:
+    image: nginx:1.29-alpine
+    environment:
+      NGINX_MAX_BODY_MB: ${MAX_UPLOAD_MB:-200}
+    volumes:
+      - ./deploy/nginx.conf.template:/etc/nginx/templates/default.conf.template:ro
+    ports:
+      - "${WEB_PORT:-3000}:8080"
+    depends_on:
+      - web
     restart: unless-stopped
 
 volumes:
