@@ -446,7 +446,7 @@ async def test_temporary_errors_are_retried_later(
     providers: dict[str, Any],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    import httpx
+    import httpx2  # The HTTP client the openai package uses.
     import openai
 
     from app import indexing
@@ -456,7 +456,7 @@ async def test_temporary_errors_are_retried_later(
     working = indexing.embeddings
 
     def timeout(texts: list[str]) -> list[list[float]]:
-        raise openai.APITimeoutError(request=httpx.Request("POST", "https://api.openai.test"))
+        raise openai.APITimeoutError(request=httpx2.Request("POST", "https://api.openai.test"))
 
     monkeypatch.setattr(indexing, "embeddings", timeout)
     assert await process_document(document_id) is Outcome.RETRY
