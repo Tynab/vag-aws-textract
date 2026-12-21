@@ -1,0 +1,33 @@
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+# The first migration predates the linter; it is kept byte-for-byte as it was applied.
+extend-exclude = ["alembic/versions/20260920_01_initial.py"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP", "SIM"]
+ignore = [
+  "B008",  # FastAPI declares dependencies as calls in parameter defaults.
+  "UP042", # DocumentStatus stays a str/Enum mix to keep its SQLAlchemy mapping unchanged.
+]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "session"
+asyncio_default_test_loop_scope = "session"
+testpaths = ["tests"]
+pythonpath = ["."]
+filterwarnings = [
+  # PyMuPDF's SWIG bindings warn on import under Python 3.12+.
+  "ignore:builtin type .* has no __module__ attribute:DeprecationWarning",
+]
+
+[tool.mypy]
+python_version = "3.12"
+plugins = ["pydantic.mypy"]
+warn_unused_ignores = true
+check_untyped_defs = true
+
+[[tool.mypy.overrides]]
+module = ["boto3", "boto3.*", "botocore", "botocore.*", "pymupdf", "pymupdf.*"]
+ignore_missing_imports = true
