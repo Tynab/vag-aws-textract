@@ -6,11 +6,11 @@ import { api, User } from "@/lib/api";
 
 type Props = {
   allowRegistration: boolean;
-  expired: boolean;
+  notice: string | null;
   onSuccess: (user: User) => void;
 };
 
-export function AuthScreen({ allowRegistration, expired, onSuccess }: Props) {
+export function AuthScreen({ allowRegistration, notice, onSuccess }: Props) {
   const [registering, setRegistering] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
@@ -67,9 +67,9 @@ export function AuthScreen({ allowRegistration, expired, onSuccess }: Props) {
               ? "Bắt đầu xây dựng kho tri thức pháp lý."
               : "Đăng nhập vào kho hồ sơ của bạn."}
           </p>
-          {expired && !error && (
+          {notice && !error && (
             <div className="notice" role="status">
-              Phiên đăng nhập đã hết hạn. Hãy đăng nhập lại.
+              {notice}
             </div>
           )}
           {register && (

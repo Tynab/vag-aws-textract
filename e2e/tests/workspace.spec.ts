@@ -7,12 +7,16 @@ const password = randomBytes(12).toString("base64url");
 
 async function register(page: Page, email: string) {
   await page.goto("/");
-  await page.getByRole("button", { name: "Chưa có tài khoản? Đăng ký" }).click();
+  await page
+    .getByRole("button", { name: "Chưa có tài khoản? Đăng ký" })
+    .click();
   await page.getByLabel("Họ và tên").fill("Luật sư Kiểm Thử");
   await page.getByLabel("Email").fill(email);
   await page.getByLabel("Mật khẩu").fill(password);
   await page.getByRole("button", { name: "Tạo tài khoản" }).click();
-  await expect(page.getByRole("heading", { name: "Kho tài liệu pháp lý" })).toBeVisible();
+  await expect(
+    page.getByRole("heading", { name: "Kho tài liệu pháp lý" }),
+  ).toBeVisible();
 }
 
 async function upload(page: Page, file: string, title: string) {
@@ -22,35 +26,70 @@ async function upload(page: Page, file: string, title: string) {
 }
 
 // Next.js adds an empty role="alert" route announcer, so match on the text as well.
-const alert = (page: Page, text: string) => page.getByRole("alert").filter({ hasText: text });
+const alert = (page: Page, text: string) =>
+  page.getByRole("alert").filter({ hasText: text });
 
 const row = (page: Page, title: string) =>
   page.locator(".document-list article").filter({ hasText: title });
 
-test("upload, ask with page images, reprocess, delete and sign out", async ({ page, context }) => {
+// The page runs under a nonce-based CSP: anything it blocks is a bug.
+test.beforeEach(async ({ context }) => {
+  await context.addInitScript(() => {
+    document.addEventListener("securitypolicyviolation", (event) => {
+      const page = window as { cspBlocked?: string[] };
+      (page.cspBlocked ??= []).push(
+        `${event.violatedDirective} ${event.blockedURI}`,
+      );
+    });
+  });
+});
+
+test.afterEach(async ({ page }) => {
+  const blocked = await page.evaluate(
+    () => (window as { cspBlocked?: string[] }).cspBlocked,
+  );
+  expect(blocked ?? []).toEqual([]);
+});
+
+test("upload, ask with page images, reprocess, delete and sign out", async ({
+  page,
+  context,
+}) => {
   const email = `e2e-${Date.now()}@example.vn`;
   await register(page, email);
 
   // The session token never reaches JavaScript.
-  expect(await page.evaluate(() => document.cookie)).not.toContain("legalsight_session");
+  expect(await page.evaluate(() => document.cookie)).not.toContain(
+    "legalsight_session",
+  );
   const cookies = await context.cookies();
-  expect(cookies.find((cookie) => cookie.name === "legalsight_session")?.httpOnly).toBe(true);
+  expect(
+    cookies.find((cookie) => cookie.name === "legalsight_session")?.httpOnly,
+  ).toBe(true);
 
   // An unsupported file is refused with a readable message.
   await upload(page, "notes.txt", "Ghi chú");
   await expect(alert(page, "Chỉ hỗ trợ PDF, PNG, JPEG và TIFF")).toBeVisible();
 
   await upload(page, "nghi-dinh.pdf", "Nghị định 130");
-  await expect(page.getByRole("status")).toContainText("Đã gửi tài liệu sang Textract");
-  await expect(row(page, "Nghị định 130")).toContainText("Sẵn sàng", { timeout: 45_000 });
+  await expect(page.getByRole("status")).toContainText(
+    "Đã gửi tài liệu sang Textract",
+  );
+  await expect(row(page, "Nghị định 130")).toContainText("Sẵn sàng", {
+    timeout: 45_000,
+  });
   await expect(row(page, "Nghị định 130")).toContainText("2 trang");
 
   await upload(page, "scan.png", "Ảnh scan biên bản");
-  await expect(row(page, "Ảnh scan biên bản")).toContainText("Sẵn sàng", { timeout: 45_000 });
+  await expect(row(page, "Ảnh scan biên bản")).toContainText("Sẵn sàng", {
+    timeout: 45_000,
+  });
 
   // Ask only within the PDF.
   await page.getByLabel("Chọn Nghị định 130").check();
-  await expect(page.getByText("Chỉ hỏi trong 1 tài liệu đã chọn")).toBeVisible();
+  await expect(
+    page.getByText("Chỉ hỏi trong 1 tài liệu đã chọn"),
+  ).toBeVisible();
   await page.getByLabel("Câu hỏi").fill("Nghị định này điều chỉnh vấn đề gì?");
   await page.getByRole("button", { name: "Phân tích" }).click();
   const answer = page.locator(".answer");
@@ -63,7 +102,9 @@ test("upload, ask with page images, reprocess, delete and sign out", async ({ pa
   await expect(dialog).toBeVisible();
   const image = dialog.getByRole("img", { name: /Ảnh trang 1/ });
   await expect(image).toBeVisible();
-  expect(await image.evaluate((element: HTMLImageElement) => element.naturalWidth)).toBeGreaterThan(0);
+  expect(
+    await image.evaluate((element: HTMLImageElement) => element.naturalWidth),
+  ).toBeGreaterThan(0);
   await page.keyboard.press("Escape");
   await expect(dialog).toBeHidden();
 
@@ -71,25 +112,47 @@ test("upload, ask with page images, reprocess, delete and sign out", async ({ pa
   const opened = context.waitForEvent("request", (request) =>
     request.url().includes("/api/v1/_e2e/s3/"),
   );
-  await row(page, "Nghị định 130").getByRole("button", { name: /Mở tệp gốc/ }).click();
+  await row(page, "Nghị định 130")
+    .getByRole("button", { name: /Mở tệp gốc/ })
+    .click();
   expect((await (await opened).response())?.status()).toBe(200);
 
   // Reprocessing runs the pipeline again and ends ready.
   page.once("dialog", (prompt) => prompt.accept());
-  await row(page, "Nghị định 130").getByRole("button", { name: /Xử lý lại/ }).click();
-  await expect(row(page, "Nghị định 130")).toContainText("Sẵn sàng", { timeout: 45_000 });
+  await row(page, "Nghị định 130")
+    .getByRole("button", { name: /Xử lý lại/ })
+    .click();
+  await expect(row(page, "Nghị định 130")).toContainText("Sẵn sàng", {
+    timeout: 45_000,
+  });
 
   // Deleting removes the document.
   page.once("dialog", (prompt) => prompt.accept());
-  await row(page, "Ảnh scan biên bản").getByRole("button", { name: /Xoá/ }).click();
+  await row(page, "Ảnh scan biên bản")
+    .getByRole("button", { name: /Xoá/ })
+    .click();
   await expect(row(page, "Ảnh scan biên bản")).toHaveCount(0);
 
   // Signing out revokes the session on the server, not only in this browser.
-  const token = (await context.cookies()).find((c) => c.name === "legalsight_session")!.value;
-  await page.getByRole("button", { name: "Đăng xuất" }).click();
-  await expect(page.getByRole("heading", { name: "Chào mừng trở lại" })).toBeVisible();
+  const token = (await context.cookies()).find(
+    (c) => c.name === "legalsight_session",
+  )!.value;
+  await page
+    .getByRole("button", { name: "Đăng xuất trên mọi thiết bị" })
+    .click();
+  await expect(
+    page.getByRole("heading", { name: "Chào mừng trở lại" }),
+  ).toBeVisible();
+  await expect(page.getByRole("status")).toContainText(
+    "Đã đăng xuất trên mọi thiết bị",
+  );
   await context.addCookies([
-    { name: "legalsight_session", value: token, url: page.url(), httpOnly: true },
+    {
+      name: "legalsight_session",
+      value: token,
+      url: page.url(),
+      httpOnly: true,
+    },
   ]);
   expect((await page.request.get("/api/v1/auth/me")).status()).toBe(401);
 
@@ -102,7 +165,10 @@ test("upload, ask with page images, reprocess, delete and sign out", async ({ pa
   await expect(row(page, "Nghị định 130")).toBeVisible();
 });
 
-test("wrong password shows an error and documents stay private", async ({ page, browser }) => {
+test("wrong password shows an error and documents stay private", async ({
+  page,
+  browser,
+}) => {
   const email = `owner-${Date.now()}@example.vn`;
   await register(page, email);
   await upload(page, "nghi-dinh.pdf", "Hồ sơ riêng");

@@ -8,12 +8,15 @@ export const STATUS_LABELS: Record<DocumentStatus, string> = {
   indexing: "Đang lập chỉ mục",
   ready: "Sẵn sàng",
   failed: "Lỗi",
+  deleting: "Đang xoá",
 };
 
 export function StatusBadge({ value }: { value: DocumentStatus }) {
   return (
     <span className={`status ${value}`}>
-      {PROCESSING.has(value) && <LoaderCircle className="spin" aria-hidden />}
+      {(PROCESSING.has(value) || value === "deleting") && (
+        <LoaderCircle className="spin" aria-hidden />
+      )}
       {STATUS_LABELS[value] ?? value}
     </span>
   );

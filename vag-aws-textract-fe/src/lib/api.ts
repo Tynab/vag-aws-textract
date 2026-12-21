@@ -1,5 +1,11 @@
 export type DocumentStatus =
-  "uploaded" | "textract_submitted" | "textract_processing" | "indexing" | "ready" | "failed";
+  | "uploaded"
+  | "textract_submitted"
+  | "textract_processing"
+  | "indexing"
+  | "ready"
+  | "failed"
+  | "deleting";
 
 export type DocumentItem = {
   id: string;
