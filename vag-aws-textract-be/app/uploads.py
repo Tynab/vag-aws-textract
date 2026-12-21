@@ -85,12 +85,20 @@ def check_file(path: Path, size: int, max_pages: int) -> CheckedFile:
             raise UploadRejected("Ảnh PNG/JPEG tối đa 10 MB (giới hạn của Textract)", 413)
         try:
             with Image.open(path) as image:
-                width, height = image.size
                 pages = int(getattr(image, "n_frames", 1))
+                if pages > max_pages:
+                    raise UploadRejected(
+                        f"Tài liệu có {pages} trang, vượt giới hạn {max_pages} trang", 413
+                    )
+                # Every frame of a TIFF has its own size.
+                for frame in range(pages):
+                    image.seek(frame)
+                    if max(image.size) > MAX_IMAGE_SIDE:
+                        raise UploadRejected(f"Ảnh tối đa {MAX_IMAGE_SIDE} điểm ảnh mỗi cạnh")
+        except UploadRejected:
+            raise
         except (UnidentifiedImageError, Image.DecompressionBombError, OSError) as exc:
             raise UploadRejected("Không đọc được ảnh (tệp hỏng hoặc quá lớn)") from exc
-        if max(width, height) > MAX_IMAGE_SIDE:
-            raise UploadRejected(f"Ảnh tối đa {MAX_IMAGE_SIDE} điểm ảnh mỗi cạnh")
 
     if pages < 1:
         raise UploadRejected("Tài liệu không có trang nào")

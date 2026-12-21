@@ -250,14 +250,78 @@ async def test_deleted_while_indexing_leaves_no_vectors(
     providers["aws"].finish(job_id)
     original = indexing.heartbeat
 
-    async def delete_midway(document: Any, job: str, status: Any = None) -> bool:
+    async def delete_midway(document: Any, claim: Any, status: Any = None) -> bool:
         if status == DocumentStatus.INDEXING:
             async with SessionLocal() as db:
                 row = await db.get(Document, document)
                 await db.delete(row)
                 await db.commit()
-        return await original(document, job, status)
+        return await original(document, claim, status)
 
     monkeypatch.setattr(indexing, "heartbeat", delete_midway)
     assert await process_document(document_id) is Outcome.SKIPPED
     assert not any(providers["store"].namespaces.values())
+
+
+async def test_documents_that_keep_killing_workers_are_failed(
+    client: AsyncClient, register: Register, providers: dict[str, Any]
+) -> None:
+    from app.indexing import MAX_ATTEMPTS, TOO_MANY_ATTEMPTS
+
+    _, document_id, job_id = await submitted(client, register)
+    providers["aws"].finish(job_id)
+    stale = now() - timedelta(minutes=settings.processing_stale_minutes + 1)
+    await set_document(
+        document_id, status=DocumentStatus.INDEXING, heartbeat_at=stale, attempts=MAX_ATTEMPTS
+    )
+    await worker.sweep()
+    document = await get(document_id)
+    assert document.status == DocumentStatus.FAILED
+    assert document.error_message == TOO_MANY_ATTEMPTS
+
+
+async def test_a_taken_over_worker_stops_writing(
+    client: AsyncClient,
+    register: Register,
+    providers: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from app import indexing
+
+    _, document_id, job_id = await submitted(client, register)
+    providers["aws"].finish(job_id)
+    original = indexing.heartbeat
+
+    async def taken_over(document: Any, claim: Any, status: Any = None) -> bool:
+        # Another worker claims the document while this one is still running.
+        await set_document(document, processing_started_at=now())
+        return await original(document, claim, status)
+
+    monkeypatch.setattr(indexing, "heartbeat", taken_over)
+    assert await process_document(document_id) is Outcome.SKIPPED
+    assert not any(providers["store"].namespaces.values())
+
+
+async def test_interrupted_uploads_are_failed(client: AsyncClient, register: Register) -> None:
+    headers = await register()
+    document_id = (await upload(client, headers)).json()["id"]
+    long_ago = now() - timedelta(minutes=settings.processing_stale_minutes + 1)
+    await set_document(document_id, status=DocumentStatus.UPLOADED, created_at=long_ago)
+    await worker.sweep()
+    assert (await get(document_id)).status == DocumentStatus.FAILED
+
+
+async def test_answers_skip_documents_that_are_not_ready(
+    client: AsyncClient, register: Register, providers: dict[str, Any]
+) -> None:
+    headers, document_id, job_id = await submitted(client, register)
+    providers["aws"].finish(job_id)
+    await worker.sweep()
+    await set_document(document_id, status=DocumentStatus.FAILED)
+    response = await client.post("/api/v1/query", headers=headers, json={"question": "Có gì?"})
+    assert response.status_code == 200
+    assert response.json()["citations"] == []
+
+
+async def test_malformed_sqs_message_is_dropped() -> None:
+    assert await worker.handle_message("not json") is True

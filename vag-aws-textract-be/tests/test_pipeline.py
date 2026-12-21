@@ -92,6 +92,7 @@ def test_tables_are_written_row_by_row() -> None:
             **line("TL1", "Mức phạt Hành vi", top=0.3),
             "Relationships": [{"Type": "CHILD", "Ids": ["w1", "w2", "w3", "w4"]}],
         },
+        line("CAP", "Nguồn: Phụ lục I", top=0.5),
         {
             **line("TL2", "2.000.000 Vượt đèn", top=0.4),
             "Relationships": [{"Type": "CHILD", "Ids": ["w5", "w6", "w7"]}],
@@ -108,10 +109,10 @@ def test_tables_are_written_row_by_row() -> None:
             "Relationships": [{"Type": "CHILD", "Ids": ["c11", "c12", "c21", "c22"]}],
         },
         layout("H", "LAYOUT_SECTION_HEADER", ["P"]),
-        layout("LT", "LAYOUT_TABLE", ["TL1", "TL2"]),
+        layout("LT", "LAYOUT_TABLE", ["TL1", "TL2", "CAP"]),
     ]
     assert extract_pages({"Blocks": blocks}) == {
-        1: "Điều 5. Mức phạt\n\nMức phạt | Hành vi\n2.000.000 | Vượt đèn"
+        1: "Điều 5. Mức phạt\n\nMức phạt | Hành vi\n2.000.000 | Vượt đèn\n\nNguồn: Phụ lục I"
     }
 
 

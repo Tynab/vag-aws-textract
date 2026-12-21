@@ -23,6 +23,7 @@ from app.config import settings
 from app.database import SessionLocal
 from app.models import WORKING_STATUSES, Activity, Document, DocumentStatus
 from app.textract_text import extract_pages
+from app.uploads import MAX_IMAGE_SIDE  # also caps Pillow's decoder in the worker
 from app.vector_store import vector_store
 
 logger = logging.getLogger(__name__)
@@ -32,7 +33,9 @@ openai_client = OpenAI(
 )
 
 GENERIC_FAILURE = "Lỗi hệ thống khi xử lý tài liệu. Hãy thử xử lý lại sau."
+TOO_MANY_ATTEMPTS = "Tài liệu làm gián đoạn bộ xử lý nhiều lần nên đã dừng. Hãy thử tệp nhỏ hơn."
 EMBEDDING_BATCH = 64
+MAX_ATTEMPTS = 3
 
 
 class PipelineError(RuntimeError):
@@ -112,6 +115,8 @@ class PageRenderer:
             return to_jpeg(Image.frombytes("RGB", (pixmap.width, pixmap.height), pixmap.samples))
         assert self.image is not None
         self.image.seek(index)
+        if max(self.image.size) > MAX_IMAGE_SIDE:
+            raise PipelineError(f"Trang {index + 1} vượt {MAX_IMAGE_SIDE} điểm ảnh mỗi cạnh.")
         # Phone photos carry their rotation in EXIF; Textract reads them upright too.
         return to_jpeg(ImageOps.exif_transpose(self.image.copy()))
 
@@ -134,17 +139,25 @@ def embeddings(texts: list[str]) -> list[list[float]]:
     return output
 
 
+def _still_ours(document: Document | None, claim: "_Claim") -> bool:
+    # processing_started_at doubles as the claim token: a takeover sets a new value.
+    return (
+        document is not None
+        and document.status in WORKING_STATUSES
+        and document.textract_job_id == claim.job_id
+        and document.processing_started_at == claim.started
+    )
+
+
 async def heartbeat(
-    document_id: uuid.UUID, job_id: str, status: DocumentStatus | None = None
+    document_id: uuid.UUID, claim: "_Claim", status: DocumentStatus | None = None
 ) -> bool:
     """Record progress. Returns False if the document was deleted or taken over."""
     async with SessionLocal() as db:
-        document = await db.get(Document, document_id)
-        if (
-            document is None
-            or document.status not in WORKING_STATUSES
-            or document.textract_job_id != job_id
-        ):
+        document = await db.scalar(
+            select(Document).where(Document.id == document_id).with_for_update()
+        )
+        if document is None or not _still_ours(document, claim):
             return False
         document.heartbeat_at = now()
         if status is not None:
@@ -179,6 +192,7 @@ async def mark_failed(document_id: uuid.UUID, message: str, job_id: str | None =
 class _Claim:
     def __init__(self, document: Document) -> None:
         self.job_id = document.textract_job_id or ""
+        self.started = document.processing_started_at
         self.s3_key = document.s3_key
         self.owner_id = document.owner_id
         self.title = document.title
@@ -201,16 +215,23 @@ async def _claim(document_id: uuid.UUID, job_id: str | None) -> _Claim | Outcome
             return Outcome.SKIPPED
         if document.status in WORKING_STATUSES:
             logger.warning("Taking over stale document %s (%s)", document.id, document.status)
-        document.status = DocumentStatus.TEXTRACT_PROCESSING
-        document.processing_started_at = document.heartbeat_at = now()
-        claim = _Claim(document)
+        current_job = document.textract_job_id
+        claim: _Claim | None = None
+        if document.attempts < MAX_ATTEMPTS:
+            document.attempts += 1
+            document.status = DocumentStatus.TEXTRACT_PROCESSING
+            document.processing_started_at = document.heartbeat_at = now()
+            claim = _Claim(document)
         await db.commit()
-        return claim
+    if claim is None:
+        logger.error("Document %s failed %s times; giving up", document_id, MAX_ATTEMPTS)
+        await mark_failed(document_id, TOO_MANY_ATTEMPTS, current_job)
+        return Outcome.FAILED
+    return claim
 
 
 async def _index(document_id: uuid.UUID, claim: _Claim) -> bool:
-    job = claim.job_id
-    result = await asyncio.to_thread(aws.analysis_result, job)
+    result = await asyncio.to_thread(aws.analysis_result, claim.job_id)
     page_text = extract_pages(result)
     prefix = claim.s3_key.rsplit("/raw/", 1)[0]
     await asyncio.to_thread(
@@ -219,7 +240,7 @@ async def _index(document_id: uuid.UUID, claim: _Claim) -> bool:
         f"{prefix}/textract/result.json",
         "application/json",
     )
-    if not await heartbeat(document_id, job):
+    if not await heartbeat(document_id, claim):
         return False
 
     records: list[tuple[int, int, str]] = []
@@ -240,12 +261,12 @@ async def _index(document_id: uuid.UUID, claim: _Claim) -> bool:
                 key = f"{prefix}/pages/{index + 1}.jpg"
                 await asyncio.to_thread(aws.put_bytes, image, key, "image/jpeg")
                 page_keys[index + 1] = key
-                if index % 10 == 9 and not await heartbeat(document_id, job):
+                if index % 10 == 9 and not await heartbeat(document_id, claim):
                     return False
         finally:
             renderer.close()
 
-    if not await heartbeat(document_id, job, DocumentStatus.INDEXING):
+    if not await heartbeat(document_id, claim, DocumentStatus.INDEXING):
         return False
     vectors: list[list[float]] = []
     texts = [record[2] for record in records]
@@ -253,7 +274,7 @@ async def _index(document_id: uuid.UUID, claim: _Claim) -> bool:
         vectors.extend(
             await asyncio.to_thread(embeddings, texts[offset : offset + EMBEDDING_BATCH])
         )
-        if not await heartbeat(document_id, job):
+        if not await heartbeat(document_id, claim):
             return False
 
     payload = [
@@ -285,7 +306,7 @@ async def _index(document_id: uuid.UUID, claim: _Claim) -> bool:
             # Deleted while we were indexing: remove what we just wrote.
             await asyncio.to_thread(vector_store.delete_document, namespace, str(document_id))
             return False
-        if document.textract_job_id != job or document.status not in WORKING_STATUSES:
+        if not _still_ours(document, claim):
             return False
         pages = result.get("DocumentMetadata", {}).get("Pages")
         document.status = DocumentStatus.READY
@@ -297,6 +318,7 @@ async def _index(document_id: uuid.UUID, claim: _Claim) -> bool:
             else None
         )
         document.processing_started_at = document.heartbeat_at = None
+        document.attempts = 0
         db.add(
             Activity(
                 owner_id=claim.owner_id,

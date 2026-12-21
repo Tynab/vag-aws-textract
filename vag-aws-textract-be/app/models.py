@@ -65,6 +65,9 @@ class Document(Base):
     processing_started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     # Refreshed by the worker after every step; a stale value means the worker died.
     heartbeat_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    # Workers that claimed the current Textract job; a document that keeps killing its
+    # worker is failed after a few attempts instead of being retried forever.
+    attempts: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), index=True
     )
@@ -72,6 +75,24 @@ class Document(Base):
         DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
     )
     owner: Mapped[User] = relationship(back_populates="documents")
+
+
+class TextractRun(Base):
+    """One row per Textract job started, for the daily page quota.
+
+    Kept when the document is deleted or reprocessed, so neither resets the quota.
+    """
+
+    __tablename__ = "textract_runs"
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    owner_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("users.id", ondelete="CASCADE"), index=True
+    )
+    document_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True))
+    pages: Mapped[int] = mapped_column(Integer)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), index=True
+    )
 
 
 class QueryLog(Base):

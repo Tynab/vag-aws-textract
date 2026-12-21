@@ -7,6 +7,7 @@ from urllib.parse import quote
 
 import boto3
 from botocore.config import Config
+from botocore.exceptions import ClientError
 
 from app.config import settings
 
@@ -85,6 +86,15 @@ class AWS:
             return body.read()
         finally:
             body.close()
+
+    def exists(self, key: str) -> bool:
+        try:
+            self.s3.head_object(Bucket=settings.s3_bucket, Key=key)
+        except ClientError as exc:
+            if exc.response.get("Error", {}).get("Code") in {"404", "NoSuchKey", "NotFound"}:
+                return False
+            raise
+        return True
 
     def download_to(self, key: str, path: str) -> None:
         self.s3.download_file(settings.s3_bucket, key, path)

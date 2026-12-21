@@ -12,13 +12,25 @@ DEFAULTS = {
     "POSTGRES_PORT": os.environ.get("PGPORT", "5432"),
     "AWS_REGION": "ap-southeast-1",
     "S3_BUCKET": "test-bucket",
-    "OPENAI_API_KEY": secrets.token_hex(8),
-    "PINECONE_API_KEY": secrets.token_hex(8),
     "PINECONE_INDEX": "test-index",
     "LOGIN_MAX_FAILED_ATTEMPTS": "3",
 }
 for key, value in DEFAULTS.items():
     os.environ.setdefault(key, value)
+# A test that forgets the fakes must never reach real services, even when the developer's
+# shell holds real credentials.
+os.environ.update(
+    {
+        "AWS_ENDPOINT_URL": "http://127.0.0.1:9",
+        "AWS_ACCESS_KEY_ID": "unused",
+        "AWS_SECRET_ACCESS_KEY": "unused",
+        "AWS_SESSION_TOKEN": "",
+        "OPENAI_BASE_URL": "http://127.0.0.1:9",
+        "OPENAI_API_KEY": "unused",
+        "PINECONE_API_KEY": "unused",
+        "PINECONE_INDEX_HOST": "http://127.0.0.1:9",
+    }
+)
 
 # Database tests drop and recreate every table, so they only run against a database
 # named for them explicitly (TEXTRACT_TEST_DATABASE=...), never the one from .env.

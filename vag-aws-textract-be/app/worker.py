@@ -60,8 +60,26 @@ async def _check_submitted(document: Document) -> None:
             await db.commit()
 
 
+async def fail_interrupted_uploads() -> None:
+    """An upload whose request died before Textract started stays "uploaded" forever."""
+    async with SessionLocal() as db:
+        await db.execute(
+            update(Document)
+            .where(
+                Document.status == DocumentStatus.UPLOADED,
+                Document.created_at < stale_before(),
+            )
+            .values(
+                status=DocumentStatus.FAILED,
+                error_message="Tải lên bị gián đoạn. Hãy xoá và tải lại tài liệu.",
+            )
+        )
+        await db.commit()
+
+
 async def sweep(submitted_older_than: timedelta | None = None) -> int:
     """Handle submitted jobs (optionally only quiet ones) and abandoned documents."""
+    await fail_interrupted_uploads()
     last_checked = func.coalesce(Document.heartbeat_at, Document.textract_started_at)
     submitted = Document.status == DocumentStatus.TEXTRACT_SUBMITTED
     if submitted_older_than is not None:
@@ -101,7 +119,11 @@ async def run_poll_worker() -> None:
 
 async def handle_message(body: str) -> bool:
     """Process one SQS message. Returns True when the message can be deleted."""
-    event = aws.notification(body)
+    try:
+        event = aws.notification(body)
+    except (ValueError, TypeError, AttributeError):
+        logger.error("Dropping a message that is not a Textract notification: %.200s", body)
+        return True
     job_id = str(event.get("JobId", ""))
     async with SessionLocal() as db:
         document = await db.scalar(select(Document).where(Document.textract_job_id == job_id))

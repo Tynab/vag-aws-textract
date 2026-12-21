@@ -47,6 +47,9 @@ class FakeAWS:
     def get_bytes(self, key: str) -> bytes:
         return self.objects[key][0]
 
+    def exists(self, key: str) -> bool:
+        return key in self.objects
+
     def download_to(self, key: str, path: str) -> None:
         with open(path, "wb") as target:
             target.write(self.objects[key][0])

@@ -12,7 +12,7 @@ from fastapi import Depends, FastAPI, File, Form, HTTPException, Response, Uploa
 from fastapi.middleware.cors import CORSMiddleware
 from openai import OpenAIError
 from pinecone.exceptions import PineconeException
-from sqlalchemy import func, or_, select, text
+from sqlalchemy import func, select, text
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -28,6 +28,7 @@ from app.models import (
     Document,
     DocumentStatus,
     QueryLog,
+    TextractRun,
     User,
 )
 from app.schemas import (
@@ -209,21 +210,24 @@ async def me(user: User = Depends(current_user)) -> User:
     return user
 
 
+async def lock_user(db: AsyncSession, user: User) -> None:
+    """Serialise quota checks of one user, so parallel requests cannot all slip under it."""
+    await db.execute(select(User.id).where(User.id == user.id).with_for_update())
+
+
 async def pages_used_today(db: AsyncSession, user: User) -> int:
-    since = now() - DAY
     used = await db.scalar(
-        select(func.coalesce(func.sum(Document.page_count), 0)).where(
-            Document.owner_id == user.id,
-            or_(
-                Document.textract_started_at >= since,
-                (Document.status == DocumentStatus.UPLOADED) & (Document.created_at >= since),
-            ),
+        select(func.coalesce(func.sum(TextractRun.pages), 0)).where(
+            TextractRun.owner_id == user.id, TextractRun.created_at >= now() - DAY
         )
     )
     return int(used or 0)
 
 
-async def check_page_budget(db: AsyncSession, user: User, pages: int) -> None:
+async def reserve_pages(
+    db: AsyncSession, user: User, document_id: uuid.UUID, pages: int
+) -> TextractRun:
+    """Check the pending and daily page limits and book the pages. Call under lock_user."""
     pending = await db.scalar(
         select(func.count())
         .select_from(Document)
@@ -241,6 +245,9 @@ async def check_page_budget(db: AsyncSession, user: User, pages: int) -> None:
                 f"Vượt hạn mức {settings.daily_page_quota} trang mỗi 24 giờ "
                 f"(đã dùng {used} trang). Hãy thử lại sau.",
             )
+    run = TextractRun(owner_id=user.id, document_id=document_id, pages=pages)
+    db.add(run)
+    return run
 
 
 def textract_failure(exc: Exception) -> tuple[int, str]:
@@ -251,7 +258,7 @@ def textract_failure(exc: Exception) -> tuple[int, str]:
     return 502, "Không thể khởi chạy Textract. Hãy thử xử lý lại sau."
 
 
-async def start_textract(db: AsyncSession, document: Document) -> None:
+async def start_textract(db: AsyncSession, document: Document, run: TextractRun) -> None:
     """Start a new Textract job for the document and commit. Raises HTTPException on failure."""
     try:
         job_id = await asyncio.to_thread(
@@ -261,12 +268,14 @@ async def start_textract(db: AsyncSession, document: Document) -> None:
         status, message = textract_failure(exc)
         document.status = DocumentStatus.FAILED
         document.error_message = message
+        await db.delete(run)  # Nothing ran, so the pages are not counted.
         await db.commit()
         raise HTTPException(status, message) from None
     document.textract_job_id = job_id
     document.status = DocumentStatus.TEXTRACT_SUBMITTED
     document.textract_started_at = now()
     document.processing_started_at = document.heartbeat_at = None
+    document.attempts = 0
     document.error_message = None
     await db.commit()
     # updated_at is set by the database; load it for the response.
@@ -304,10 +313,9 @@ async def upload_document(
         except UploadRejected as exc:
             raise HTTPException(exc.status_code, str(exc)) from None
 
-        # Lock the user row so parallel uploads cannot both slip under the quota.
-        await db.execute(select(User.id).where(User.id == user.id).with_for_update())
-        await check_page_budget(db, user, checked.page_count)
+        await lock_user(db, user)
         document_id = uuid.uuid4()
+        run = await reserve_pages(db, user, document_id, checked.page_count)
         filename = clean_filename(file.filename, checked.extension)
         document = Document(
             id=document_id,
@@ -328,8 +336,9 @@ async def upload_document(
             with path.open("rb") as source:
                 await asyncio.to_thread(aws.put_file, source, document.s3_key, checked.content_type)
         except UPSTREAM_ERRORS as exc:
-            document.status = DocumentStatus.FAILED
-            document.error_message = "Không lưu được tệp lên S3. Hãy xoá và tải lại."
+            # Nothing usable was stored: forget the document and give the pages back.
+            await db.delete(document)
+            await db.delete(run)
             await db.commit()
             raise upstream_unavailable(exc, "S3 upload") from None
 
@@ -340,7 +349,7 @@ async def upload_document(
             detail={"document_id": str(document_id), "filename": filename},
         )
     )
-    await start_textract(db, document)
+    await start_textract(db, document, run)
     return document_out(document)
 
 
@@ -403,16 +412,19 @@ async def page_image_url(
 async def reprocess_document(
     document_id: uuid.UUID, user: User = Depends(current_user), db: AsyncSession = Depends(get_db)
 ) -> DocumentOut:
-    await db.execute(select(User.id).where(User.id == user.id).with_for_update())
+    await lock_user(db, user)
     document = await owned_document(db, user, document_id, lock=True)
     if is_locked(document) or document.status == DocumentStatus.TEXTRACT_SUBMITTED:
         raise HTTPException(409, "Tài liệu đang được xử lý")
     if document.status == DocumentStatus.UPLOADED:
         raise HTTPException(409, "Tệp gốc chưa được lưu đầy đủ; hãy xoá và tải lại")
-    if settings.daily_page_quota:
-        used = await pages_used_today(db, user)
-        if used + (document.page_count or 1) > settings.daily_page_quota:
-            raise HTTPException(429, f"Vượt hạn mức {settings.daily_page_quota} trang mỗi 24 giờ")
+    try:
+        stored = await asyncio.to_thread(aws.exists, document.s3_key)
+    except UPSTREAM_ERRORS as exc:
+        raise upstream_unavailable(exc, "Checking the original file") from None
+    if not stored:
+        raise HTTPException(409, "Không còn tệp gốc; hãy xoá và tải lại tài liệu")
+    run = await reserve_pages(db, user, document.id, document.page_count or 1)
     db.add(
         Activity(
             owner_id=user.id,
@@ -420,7 +432,7 @@ async def reprocess_document(
             detail={"document_id": str(document_id)},
         )
     )
-    await start_textract(db, document)
+    await start_textract(db, document, run)
     return document_out(document)
 
 
@@ -452,16 +464,6 @@ async def delete_document(
 async def ask(
     payload: AskRequest, user: User = Depends(current_user), db: AsyncSession = Depends(get_db)
 ) -> AskResponse:
-    if settings.daily_query_quota:
-        asked = await db.scalar(
-            select(func.count())
-            .select_from(QueryLog)
-            .where(QueryLog.owner_id == user.id, QueryLog.created_at >= now() - DAY)
-        )
-        if (asked or 0) >= settings.daily_query_quota:
-            raise HTTPException(
-                429, f"Vượt hạn mức {settings.daily_query_quota} câu hỏi mỗi 24 giờ"
-            )
     clauses: list[dict[str, Any]] = []
     if payload.matter_code:
         clauses.append({"matter_code": {"$eq": payload.matter_code}})
@@ -484,30 +486,79 @@ async def ask(
             )
         clauses.append({"document_id": {"$in": sorted(str(item) for item in allowed)}})
     filter_ = clauses[0] if len(clauses) == 1 else {"$and": clauses} if clauses else None
-    # Release the connection before the slow model calls.
+
+    # Book the question before the paid calls, so parallel or failing requests count too.
+    await lock_user(db, user)
+    if settings.daily_query_quota:
+        asked = await db.scalar(
+            select(func.count())
+            .select_from(QueryLog)
+            .where(QueryLog.owner_id == user.id, QueryLog.created_at >= now() - DAY)
+        )
+        if (asked or 0) >= settings.daily_query_quota:
+            raise HTTPException(
+                429, f"Vượt hạn mức {settings.daily_query_quota} câu hỏi mỗi 24 giờ"
+            )
+    log = QueryLog(
+        owner_id=user.id,
+        question=payload.question,
+        answer="",
+        matter_code=payload.matter_code,
+        citations=[],
+    )
+    db.add(log)
+    # Commit also releases the connection before the slow model calls.
     await db.commit()
+
     try:
         vector = (await asyncio.to_thread(embeddings, [payload.question]))[0]
-        matches = await asyncio.to_thread(
-            vector_store.query, str(user.id), vector, payload.top_k, filter_
+        # Ask for extra matches: vectors of documents that are not ready (failed,
+        # being reprocessed) are dropped below.
+        found = await asyncio.to_thread(
+            vector_store.query, str(user.id), vector, payload.top_k * 2, filter_
         )
-        answer, citations = await asyncio.to_thread(answer_with_visuals, payload.question, matches)
+        found_ids = {str((match.metadata or {}).get("document_id")) for match in found}
+        ready = {
+            str(item)
+            for item in await db.scalars(
+                select(Document.id).where(
+                    Document.owner_id == user.id,
+                    Document.status == DocumentStatus.READY,
+                    Document.id.in_([uuid.UUID(i) for i in found_ids if _is_uuid(i)]),
+                )
+            )
+        }
+        await db.commit()
+        matches = [m for m in found if str((m.metadata or {}).get("document_id")) in ready]
+        answer, citations = await asyncio.to_thread(
+            answer_with_visuals, payload.question, matches[: payload.top_k]
+        )
     except PipelineError as exc:
+        await record_answer(db, log, f"[lỗi] {exc}", [])
         raise HTTPException(422, str(exc)) from None
     except UPSTREAM_ERRORS as exc:
+        await record_answer(db, log, "[lỗi] dịch vụ không phản hồi", [])
         raise upstream_unavailable(exc, "Answering a question") from None
-    db.add(
-        QueryLog(
-            owner_id=user.id,
-            question=payload.question,
-            answer=answer,
-            matter_code=payload.matter_code,
-            citations=citations,
-        )
-    )
+    await record_answer(db, log, answer, citations)
     db.add(Activity(owner_id=user.id, action="query_created", detail={"sources": len(citations)}))
     await db.commit()
     return AskResponse.model_validate({"answer": answer, "citations": citations})
+
+
+def _is_uuid(value: str) -> bool:
+    try:
+        uuid.UUID(value)
+    except ValueError:
+        return False
+    return True
+
+
+async def record_answer(
+    db: AsyncSession, log: QueryLog, answer: str, citations: list[dict[str, Any]]
+) -> None:
+    log.answer = answer
+    log.citations = citations
+    await db.commit()
 
 
 @app.get("/api/v1/documents/{document_id}", response_model=DocumentOut)

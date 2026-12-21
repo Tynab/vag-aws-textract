@@ -164,9 +164,18 @@ export function Dashboard({ user, limits, onSignedOut }: Props) {
   }
 
   async function openOriginal(doc: DocumentItem) {
+    // Open the tab during the click; browsers block pop-ups opened after an await.
+    const tab = window.open("", "_blank");
     try {
-      window.open(await api.download(doc.id), "_blank", "noopener,noreferrer");
+      const url = await api.download(doc.id);
+      if (tab) {
+        tab.opener = null;
+        tab.location.href = url;
+      } else {
+        window.location.assign(url);
+      }
     } catch (error) {
+      tab?.close();
       fail(error, "Không mở được tệp gốc");
     }
   }

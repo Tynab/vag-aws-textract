@@ -299,3 +299,99 @@ async def test_provider_errors_do_not_leak_details(
 async def test_health(client: AsyncClient) -> None:
     assert (await client.get("/health/live")).json() == {"status": "ok"}
     assert (await client.get("/health/ready")).json() == {"status": "ready"}
+
+
+async def test_deleting_or_reprocessing_does_not_reset_the_page_quota(
+    client: AsyncClient, register: Register, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    headers = await register()
+    monkeypatch.setattr(settings, "daily_page_quota", 5)
+    first = (await upload(client, headers, samples.pdf(pages=3))).json()["id"]
+    assert (await client.delete(f"/api/v1/documents/{first}", headers=headers)).status_code == 204
+    # The deleted document's Textract job already ran: its 3 pages still count.
+    assert (await upload(client, headers, samples.pdf(pages=3))).status_code == 429
+
+    second = (await upload(client, headers, samples.pdf(pages=2))).json()["id"]
+    await set_document(second, status=DocumentStatus.FAILED)
+    again = await client.post(f"/api/v1/documents/{second}/reprocess", headers=headers)
+    assert again.status_code == 429
+
+
+async def test_failed_textract_start_or_storage_gives_pages_back(
+    client: AsyncClient,
+    register: Register,
+    providers: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from botocore.exceptions import ClientError
+
+    headers = await register()
+    monkeypatch.setattr(settings, "daily_page_quota", 3)
+    providers["aws"].fail_start = ClientError(
+        {"Error": {"Code": "ThrottlingException"}}, "StartDocumentAnalysis"
+    )
+    assert (await upload(client, headers, samples.pdf(pages=3))).status_code == 502
+    providers["aws"].fail_start = None
+
+    def broken_put(*args: Any) -> None:
+        raise ClientError({"Error": {"Code": "SlowDown"}}, "PutObject")
+
+    working_put = providers["aws"].put_file
+    providers["aws"].put_file = broken_put
+    assert (await upload(client, headers, samples.pdf(pages=3))).status_code == 502
+    documents = (await client.get("/api/v1/documents", headers=headers)).json()
+    # The S3 failure leaves no half-stored document behind.
+    assert [doc["status"] for doc in documents] == ["failed"]
+    providers["aws"].put_file = working_put
+    assert (await upload(client, headers, samples.pdf(pages=3))).status_code == 202
+
+
+async def test_reprocess_needs_the_original_file(
+    client: AsyncClient, register: Register, providers: dict[str, Any]
+) -> None:
+    headers = await register()
+    document_id = (await upload(client, headers)).json()["id"]
+    await set_document(document_id, status=DocumentStatus.FAILED)
+    providers["aws"].objects.clear()
+    response = await client.post(f"/api/v1/documents/{document_id}/reprocess", headers=headers)
+    assert response.status_code == 409
+
+
+async def test_parallel_questions_cannot_exceed_the_quota(
+    client: AsyncClient, register: Register, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import asyncio
+
+    headers = await register()
+    monkeypatch.setattr(settings, "daily_query_quota", 2)
+    responses = await asyncio.gather(
+        *[
+            client.post("/api/v1/query", headers=headers, json={"question": f"Câu {i}?"})
+            for i in range(6)
+        ]
+    )
+    assert sorted(r.status_code for r in responses) == [200, 200, 429, 429, 429, 429]
+
+
+async def test_chunked_body_over_the_limit_gets_413(
+    client: AsyncClient, register: Register
+) -> None:
+    from httpx import ASGITransport
+
+    from app.body_limit import BodySizeLimitMiddleware
+    from app.main import app
+
+    headers = await register()
+    limited = BodySizeLimitMiddleware(app, max_bytes=1000, message="quá lớn")
+
+    async def body():
+        for _ in range(10):
+            yield b"x" * 500
+
+    async with AsyncClient(transport=ASGITransport(app=limited), base_url="http://t") as http:
+        response = await http.post(
+            "/api/v1/query", headers={**headers, "content-type": "application/json"}, content=body()
+        )
+        small = await http.post("/api/v1/query", headers=headers, json={"question": "Nhỏ?"})
+    assert response.status_code == 413 and response.json() == {"detail": "quá lớn"}
+    assert small.status_code == 200

@@ -83,6 +83,10 @@ async function proxy(request: NextRequest, context: RouteContext): Promise<Respo
     } as RequestInit);
   } catch (error) {
     console.error("Backend request failed", { method: request.method, route, error });
+    if (route === LOGOUT_PATH) {
+      // Sign this browser out even when the API cannot be reached to revoke the token.
+      return withSessionCookie(new NextResponse(null, { status: 204 }), request, null);
+    }
     return Response.json({ detail: "Không kết nối được máy chủ API" }, { status: 502 });
   }
 

@@ -131,6 +131,18 @@ def extract_pages(result: dict[str, Any]) -> dict[int, str]:
                         used_tables.update(tables)
                         used_lines.update(line["Id"] for line in lines)
                         parts.extend(rendered)
+                        # Captions or notes inside the table area but outside every cell.
+                        outside = [
+                            line["Text"]
+                            for line in lines
+                            if line.get("Text")
+                            and not any(
+                                document.word_table.get(word) in used_tables
+                                for word in _child_ids(line)
+                            )
+                        ]
+                        if outside:
+                            parts.append("\n".join(outside))
                         continue
                 used_lines.update(line["Id"] for line in lines)
                 text = "\n".join(line["Text"] for line in lines if line.get("Text"))

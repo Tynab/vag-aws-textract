@@ -3,7 +3,8 @@
 For end-to-end browser tests only. Textract "finishes" a job a couple of seconds after it
 starts, reading the real text of uploaded PDFs; presigned S3 links are served by this
 process under /api/v1/_e2e/s3/ (reached through the web app's own proxy, so the
-page's Content-Security-Policy allows them). The database is real (POSTGRES_* settings, schema from alembic).
+page's Content-Security-Policy allows them). The database is real (POSTGRES_* settings,
+schema from alembic).
 
     python -m tests.e2e_server --port 8000
 """
@@ -22,6 +23,15 @@ os.environ.setdefault("PINECONE_INDEX", "e2e")
 os.environ.setdefault("AWS_REGION", "ap-southeast-1")
 os.environ.setdefault("S3_BUCKET", "e2e")
 os.environ.setdefault("WORKER_POLL_SECONDS", "1")
+# Every provider is faked; make sure nothing can reach the real ones.
+os.environ.update(
+    {
+        "AWS_ENDPOINT_URL": "http://127.0.0.1:9",
+        "AWS_ACCESS_KEY_ID": "unused",
+        "AWS_SECRET_ACCESS_KEY": "unused",
+        "OPENAI_BASE_URL": "http://127.0.0.1:9",
+    }
+)
 
 import pymupdf  # noqa: E402
 import uvicorn  # noqa: E402
@@ -56,7 +66,9 @@ class E2EAWS(FakeAWS):
         for number, text in enumerate(pages, start=1):
             for index, value in enumerate(item for item in text.splitlines() if item.strip()):
                 blocks.append(line(f"{number}-{index}", value, top=index / 100, page=number))
-        job.update(status="SUCCEEDED", result={"DocumentMetadata": {"Pages": len(pages)}, "Blocks": blocks})
+        job.update(
+            status="SUCCEEDED", result={"DocumentMetadata": {"Pages": len(pages)}, "Blocks": blocks}
+        )
 
     def analysis_status(self, job_id: str) -> tuple[str, str | None]:
         self._settle(job_id)

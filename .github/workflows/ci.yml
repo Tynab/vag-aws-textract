@@ -136,7 +136,8 @@ jobs:
           cp -r public .next/standalone/public
           BACKEND_INTERNAL_URL=http://127.0.0.1:8000 PORT=3000 HOSTNAME=127.0.0.1 \
             nohup node .next/standalone/server.js > ../web.log 2>&1 &
-          for i in $(seq 30); do curl -sf http://127.0.0.1:3000/api/v1/config && break; sleep 1; done
+          for i in $(seq 30); do curl -sf http://127.0.0.1:3000/api/v1/config && exit 0; sleep 1; done
+          echo "The web app or the API did not start"; exit 1
       - name: Run Playwright
         working-directory: e2e
         run: |

@@ -6,17 +6,20 @@ an oversized upload would be written out completely before the endpoint could re
 
 import json
 
+from fastapi import HTTPException
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 
-class _TooLarge(Exception):
-    pass
+class _TooLarge(HTTPException):
+    """Raised while the body is read. FastAPI passes HTTPExceptions raised during body
+    parsing through unchanged, so a chunked body that grows too large also gets a 413."""
 
 
 class BodySizeLimitMiddleware:
     def __init__(self, app: ASGIApp, max_bytes: int, message: str) -> None:
         self.app = app
         self.max_bytes = max_bytes
+        self.message = message
         self.body = json.dumps({"detail": message}, ensure_ascii=False).encode()
 
     async def _reject(self, send: Send) -> None:
@@ -52,7 +55,7 @@ class BodySizeLimitMiddleware:
             if message["type"] == "http.request":
                 received += len(message.get("body", b""))
                 if received > self.max_bytes:
-                    raise _TooLarge
+                    raise _TooLarge(413, self.message)
             return message
 
         async def tracking_send(message: Message) -> None:

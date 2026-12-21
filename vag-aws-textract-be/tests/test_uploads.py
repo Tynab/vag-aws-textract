@@ -85,3 +85,15 @@ def test_clean_filename(name: str, expected: str) -> None:
 def test_long_filename_keeps_its_extension() -> None:
     cleaned = clean_filename("a" * 400 + ".pdf", ".pdf")
     assert len(cleaned) == 200 and cleaned.endswith(".pdf")
+
+
+def test_every_tiff_frame_is_size_checked(tmp_path: Path) -> None:
+    from io import BytesIO
+
+    from PIL import Image
+
+    frames = [Image.new("1", (100, 100)), Image.new("1", (10_001, 10))]
+    output = BytesIO()
+    frames[0].save(output, format="TIFF", save_all=True, append_images=frames[1:])
+    with pytest.raises(UploadRejected, match="điểm ảnh"):
+        check_file(*write(tmp_path, output.getvalue()), max_pages=10)
