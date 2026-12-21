@@ -40,7 +40,7 @@ jobs:
       PGUSER: ci
       TEXTRACT_TEST_DATABASE: textract_test
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
       - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
@@ -69,7 +69,7 @@ jobs:
       run:
         working-directory: vag-aws-textract-fe
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
       - uses: actions/setup-node@v5
         with:
           node-version: 22
@@ -106,7 +106,7 @@ jobs:
       POSTGRES_HOST: localhost
       POSTGRES_DATABASE: textract_e2e
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
       - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
@@ -157,6 +157,6 @@ jobs:
     name: Docker images build
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
       - run: docker build -t textract-api vag-aws-textract-be
       - run: docker build -t textract-web vag-aws-textract-fe
