@@ -14,6 +14,13 @@ updates:
     groups:
       npm:
         patterns: ["*"]
+    ignore:
+      # eslint-config-next and typescript-eslint need TypeScript below 6.1, and
+      # eslint-plugin-react does not support ESLint 10. Drop these once they do.
+      - dependency-name: typescript
+        versions: [">=6.1"]
+      - dependency-name: eslint
+        versions: [">=10"]
   - package-ecosystem: github-actions
     directory: /
     schedule:
