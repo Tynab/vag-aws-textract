@@ -16,6 +16,8 @@ class DocumentStatus(str, enum.Enum):
     INDEXING = "indexing"
     READY = "ready"
     FAILED = "failed"
+    # Its files and vectors are being removed; the row goes once that finishes.
+    DELETING = "deleting"
 
 
 # Statuses in which a worker owns the document (it is reading Textract output or indexing).

@@ -1,6 +1,8 @@
 """In-memory stand-ins for S3/Textract, Pinecone and OpenAI used by the tests."""
 
+import gzip
 import hashlib
+import json
 import uuid
 from types import SimpleNamespace
 from typing import Any, BinaryIO
@@ -34,6 +36,7 @@ class FakeAWS:
         self.jobs: dict[str, dict[str, Any]] = {}
         self.started: list[dict[str, Any]] = []
         self.fail_start: Exception | None = None
+        self.results_read: list[str] = []
         self.default_result: dict[str, Any] = textract_result({1: ["Điều 1. Phạm vi điều chỉnh"]})
 
     # S3
@@ -43,6 +46,10 @@ class FakeAWS:
 
     def put_bytes(self, data: bytes, key: str, content_type: str) -> None:
         self.objects[key] = (data, content_type)
+
+    def upload_path(self, path: str, key: str, content_type: str) -> None:
+        with open(path, "rb") as source:
+            self.objects[key] = (source.read(), content_type)
 
     def get_bytes(self, key: str) -> bytes:
         return self.objects[key][0]
@@ -81,10 +88,14 @@ class FakeAWS:
         job = self.jobs[job_id]
         return job["status"], job.get("message")
 
-    def analysis_result(self, job_id: str) -> dict[str, Any]:
+    def analysis_result(self, job_id: str, raw_path: str | None = None) -> dict[str, Any]:
         job = self.jobs[job_id]
         if job["status"] not in JOB_FINISHED_OK:
             raise TextractJobError(job.get("message") or job["status"])
+        self.results_read.append(job_id)
+        if raw_path:
+            with gzip.open(raw_path, "wt", encoding="utf-8") as raw:
+                raw.write(json.dumps(job["result"]) + "\n")
         return {"JobStatus": job["status"], **job["result"]}
 
 
@@ -97,6 +108,20 @@ class FakeVectorStore:
         space = self.namespaces.setdefault(namespace, {})
         for vector in vectors:
             space[vector["id"]] = vector
+
+    def document_ids(self, namespace: str, document_id: str) -> list[str]:
+        space = self.namespaces.get(namespace, {})
+        return [key for key in space if key.startswith(f"{document_id}:")]
+
+    def replace_document(
+        self, namespace: str, document_id: str, vectors: list[dict[str, Any]]
+    ) -> None:
+        keep = {vector["id"] for vector in vectors}
+        self.upsert(namespace, vectors)
+        space = self.namespaces.get(namespace, {})
+        for key in self.document_ids(namespace, document_id):
+            if key not in keep:
+                del space[key]
 
     def delete_document(self, namespace: str, document_id: str) -> None:
         space = self.namespaces.get(namespace, {})

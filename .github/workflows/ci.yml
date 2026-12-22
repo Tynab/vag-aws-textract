@@ -160,3 +160,13 @@ jobs:
       - uses: actions/checkout@v5
       - run: docker build -t textract-api vag-aws-textract-be
       - run: docker build -t textract-web vag-aws-textract-fe
+      - name: Check the edge proxy configuration
+        run: |
+          docker run --rm --add-host web:127.0.0.1 -e NGINX_MAX_BODY_MB=200 \
+            -v "$PWD/deploy/nginx.conf.template:/etc/nginx/templates/default.conf.template:ro" \
+            nginx:1.29-alpine nginx -t
+      - name: Check the Compose file
+        run: |
+          printf 'APP_SECRET_KEY=%s\nPOSTGRES_PASSWORD=%s\nS3_BUCKET=b\nAWS_REGION=ap-southeast-1\n' \
+            "$(openssl rand -hex 32)" "$(openssl rand -hex 16)" > .env
+          docker compose config --quiet

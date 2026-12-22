@@ -23,6 +23,8 @@ os.environ.setdefault("PINECONE_INDEX", "e2e")
 os.environ.setdefault("AWS_REGION", "ap-southeast-1")
 os.environ.setdefault("S3_BUCKET", "e2e")
 os.environ.setdefault("WORKER_POLL_SECONDS", "1")
+# Every test registers from 127.0.0.1; keep the per-address limit out of the way.
+os.environ.setdefault("REGISTRATIONS_PER_IP_PER_HOUR", "1000")
 # Every provider is faked; make sure nothing can reach the real ones.
 os.environ.update(
     {

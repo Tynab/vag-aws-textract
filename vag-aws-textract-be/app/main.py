@@ -8,8 +8,10 @@ from pathlib import Path
 from typing import Any
 
 from botocore.exceptions import BotoCoreError, ClientError
-from fastapi import Depends, FastAPI, File, Form, HTTPException, Response, UploadFile
+from fastapi import Depends, FastAPI, File, Form, HTTPException, Request, Response, UploadFile
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 from openai import OpenAIError
 from pinecone.exceptions import PineconeException
 from sqlalchemy import func, select, text
@@ -17,7 +19,7 @@ from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.aws_services import StorageError, aws
-from app.body_limit import BodySizeLimitMiddleware
+from app.body_limit import BodySizeLimitMiddleware, valid_token
 from app.config import settings
 from app.database import engine, get_db
 from app.indexing import PipelineError, answer_with_visuals, embeddings, is_stale, now
@@ -42,7 +44,17 @@ from app.schemas import (
     TokenOut,
     UserOut,
 )
-from app.security import create_token, current_user, failed_logins, hash_password, verify_password
+from app.security import (
+    client_ip,
+    create_token,
+    current_user,
+    decode_token,
+    failed_logins,
+    failed_logins_per_ip,
+    hash_password,
+    registrations,
+    verify_password,
+)
 from app.uploads import MAX_IMAGE_BYTES, UploadRejected, check_file, clean_filename
 from app.vector_store import vector_store
 
@@ -63,6 +75,7 @@ BAD_DOCUMENT_ERRORS = {
 }
 START_ERRORS: tuple[type[Exception], ...] = (*UPSTREAM_ERRORS, RuntimeError)
 DAY = timedelta(hours=24)
+GLOBAL_QUOTA_LOCK = 0x7E4C7A01  # Any fixed number; only this app uses it.
 
 
 @asynccontextmanager
@@ -90,12 +103,58 @@ app.add_middleware(
     allow_methods=["GET", "POST", "DELETE"],
     allow_headers=["Authorization", "Content-Type"],
 )
-# Multipart framing adds a little on top of the file itself.
+# JSON bodies are small; only the upload route takes large bodies, and only from a caller
+# with a valid token (checked before the body is read). Multipart framing adds a little.
 app.add_middleware(
     BodySizeLimitMiddleware,
-    max_bytes=settings.max_upload_bytes + 1024 * 1024,
-    message=f"Tệp vượt quá {settings.max_upload_mb} MB",
+    max_bytes=64 * 1024,
+    message="Yêu cầu quá lớn",
+    large_paths={"POST /api/v1/documents": settings.max_upload_bytes + 1024 * 1024},
+    large_message=f"Tệp vượt quá {settings.max_upload_mb} MB",
+    token_check=valid_token(decode_token),
 )
+
+VALIDATION_MESSAGES = {
+    "missing": "Thiếu thông tin bắt buộc",
+    "string_too_short": "Nội dung quá ngắn",
+    "string_too_long": "Nội dung quá dài",
+    "value_error": "Giá trị không hợp lệ",
+    "uuid_parsing": "Mã không hợp lệ",
+    "json_invalid": "Dữ liệu gửi lên không đúng định dạng",
+    "too_long": "Quá nhiều mục",
+}
+FIELD_NAMES = {
+    "email": "Email",
+    "password": "Mật khẩu",
+    "full_name": "Họ và tên",
+    "title": "Tiêu đề",
+    "question": "Câu hỏi",
+    "matter_code": "Mã hồ sơ",
+    "file": "Tệp",
+    "document_ids": "Tài liệu",
+    "top_k": "Số nguồn",
+}
+
+
+@app.exception_handler(RequestValidationError)
+async def validation_error(_: Request, exc: RequestValidationError) -> JSONResponse:
+    """Short Vietnamese messages; never echo the submitted values (they may be passwords)."""
+    details = []
+    for error in exc.errors():
+        field = next(
+            (FIELD_NAMES[part] for part in reversed(error.get("loc", ())) if part in FIELD_NAMES),
+            None,
+        )
+        kind = str(error.get("type"))
+        context = error.get("ctx") or {}
+        message = VALIDATION_MESSAGES.get(kind, "Giá trị không hợp lệ")
+        if kind == "string_too_short" and "min_length" in context:
+            message = f"Cần ít nhất {context['min_length']} ký tự"
+        elif kind == "value_error" and "email" in str(error.get("msg", "")).lower():
+            message = "Email không hợp lệ"
+        text_out = f"{field}: {message}" if field else message
+        details.append({"loc": list(error.get("loc", ())), "msg": text_out})
+    return JSONResponse({"detail": details}, status_code=422)
 
 
 def upstream_unavailable(exc: Exception, action: str) -> HTTPException:
@@ -104,11 +163,11 @@ def upstream_unavailable(exc: Exception, action: str) -> HTTPException:
 
 
 def is_locked(document: Document) -> bool:
-    """A worker owns the document, or its upload request is still running."""
+    """A worker owns the document, or an upload, reprocess or delete request is running."""
     if document.status in WORKING_STATUSES:
         return not is_stale(document)
-    if document.status == DocumentStatus.UPLOADED:
-        return document.created_at > now() - timedelta(minutes=settings.processing_stale_minutes)
+    if document.status in {DocumentStatus.UPLOADED, DocumentStatus.DELETING}:
+        return document.updated_at > now() - timedelta(minutes=settings.processing_stale_minutes)
     return False
 
 
@@ -156,19 +215,36 @@ async def limits() -> LimitsOut:
         max_upload_mb=settings.max_upload_mb,
         max_image_mb=MAX_IMAGE_BYTES // (1024 * 1024),
         max_document_pages=settings.max_document_pages,
-        allow_registration=settings.allow_registration,
+        allow_registration=settings.registration_open,
+    )
+
+
+def too_many(wait: int) -> HTTPException:
+    return HTTPException(
+        429,
+        "Bạn thao tác quá nhiều lần. Hãy thử lại sau ít phút.",
+        headers={"Retry-After": str(wait)},
     )
 
 
 @app.post("/api/v1/auth/register", response_model=TokenOut, status_code=201)
-async def register(payload: RegisterRequest, db: AsyncSession = Depends(get_db)) -> TokenOut:
-    if not settings.allow_registration:
+async def register(
+    payload: RegisterRequest, request: Request, db: AsyncSession = Depends(get_db)
+) -> TokenOut:
+    if not settings.registration_open:
         raise HTTPException(403, "Hệ thống đang tắt đăng ký tài khoản mới")
+    ip = client_ip(request)
+    if wait := registrations.retry_after(ip):
+        raise too_many(wait)
     email = payload.email.lower()
     if await db.scalar(select(User.id).where(User.email == email)):
         raise HTTPException(409, "Email đã tồn tại")
+    await db.commit()  # Do not hold a transaction (and a pooled connection) during the hash.
+    registrations.record_failure(ip)  # counts every new account, not only failures
     user = User(
-        email=email, full_name=payload.full_name, password_hash=hash_password(payload.password)
+        email=email,
+        full_name=payload.full_name,
+        password_hash=await hash_password(payload.password),
     )
     db.add(user)
     try:
@@ -182,19 +258,24 @@ async def register(payload: RegisterRequest, db: AsyncSession = Depends(get_db))
 
 
 @app.post("/api/v1/auth/login", response_model=TokenOut)
-async def login(payload: LoginRequest, db: AsyncSession = Depends(get_db)) -> TokenOut:
+async def login(
+    payload: LoginRequest, request: Request, db: AsyncSession = Depends(get_db)
+) -> TokenOut:
     email = payload.email.lower()
-    if wait := failed_logins.retry_after(email):
-        raise HTTPException(
-            429,
-            "Đăng nhập sai quá nhiều lần. Hãy thử lại sau ít phút.",
-            headers={"Retry-After": str(wait)},
-        )
+    ip = client_ip(request)
+    # Counted per e-mail from one address, and per address: a stranger guessing elsewhere
+    # cannot lock the owner out, and spraying passwords over many e-mails is still capped.
+    pair = f"{ip}|{email}"
+    if wait := max(failed_logins.retry_after(pair), failed_logins_per_ip.retry_after(ip)):
+        raise too_many(wait)
     user = await db.scalar(select(User).where(User.email == email))
-    if not verify_password(payload.password, user.password_hash if user else None) or not user:
-        failed_logins.record_failure(email)
+    await db.commit()  # Do not hold a transaction open during the slow hash.
+    valid = await verify_password(payload.password, user.password_hash if user else None)
+    if not valid or not user:
+        failed_logins.record_failure(pair)
+        failed_logins_per_ip.record_failure(ip)
         raise HTTPException(401, "Email hoặc mật khẩu không đúng")
-    failed_logins.reset(email)
+    failed_logins.reset(pair)
     return TokenOut(access_token=create_token(user), user=UserOut.model_validate(user))
 
 
@@ -245,7 +326,20 @@ async def reserve_pages(
                 f"Vượt hạn mức {settings.daily_page_quota} trang mỗi 24 giờ "
                 f"(đã dùng {used} trang). Hãy thử lại sau.",
             )
-    run = TextractRun(owner_id=user.id, document_id=document_id, pages=pages)
+    if settings.global_daily_page_quota:
+        # One lock for everybody, held until commit, so parallel users cannot overshoot.
+        await db.execute(text("SELECT pg_advisory_xact_lock(:key)"), {"key": GLOBAL_QUOTA_LOCK})
+        everyone = await db.scalar(
+            select(func.coalesce(func.sum(TextractRun.pages), 0)).where(
+                TextractRun.created_at >= now() - DAY
+            )
+        )
+        if int(everyone or 0) + pages > settings.global_daily_page_quota:
+            logger.warning("Global daily page quota reached (%s pages)", everyone)
+            raise HTTPException(
+                429, "Hệ thống đã dùng hết hạn mức xử lý trong ngày. Hãy thử lại sau."
+            )
+    run = TextractRun(id=uuid.uuid4(), owner_id=user.id, document_id=document_id, pages=pages)
     db.add(run)
     return run
 
@@ -261,8 +355,9 @@ def textract_failure(exc: Exception) -> tuple[int, str]:
 async def start_textract(db: AsyncSession, document: Document, run: TextractRun) -> None:
     """Start a new Textract job for the document and commit. Raises HTTPException on failure."""
     try:
+        # The run's id is the idempotency token: a retried request gets the same job.
         job_id = await asyncio.to_thread(
-            aws.start_analysis, document.s3_key, uuid.uuid4().hex, document.id.hex
+            aws.start_analysis, document.s3_key, run.id.hex, document.id.hex
         )
     except START_ERRORS as exc:
         status, message = textract_failure(exc)
@@ -416,24 +511,64 @@ async def reprocess_document(
     document = await owned_document(db, user, document_id, lock=True)
     if is_locked(document) or document.status == DocumentStatus.TEXTRACT_SUBMITTED:
         raise HTTPException(409, "Tài liệu đang được xử lý")
+    if document.status == DocumentStatus.DELETING:
+        raise HTTPException(409, "Tài liệu chưa xoá xong; hãy xoá lại")
     if document.status == DocumentStatus.UPLOADED:
         raise HTTPException(409, "Tệp gốc chưa được lưu đầy đủ; hãy xoá và tải lại")
+    activity = Activity(
+        owner_id=user.id, action="document_reprocessed", detail={"document_id": str(document_id)}
+    )
+    reuse_after = now() - timedelta(days=settings.textract_result_reuse_days)
+    if (
+        document.textract_job_id
+        and document.textract_started_at is not None
+        and document.textract_started_at > reuse_after
+    ):
+        # Textract keeps a finished job's result for 7 days: index it again without paying
+        # for a new job. Only once per job: clearing textract_started_at means a reprocess
+        # after this one starts a fresh job, so a failure that repeats cannot trap the user.
+        document.status = DocumentStatus.TEXTRACT_SUBMITTED
+        document.textract_started_at = None
+        document.processing_started_at = None
+        # For a waiting job heartbeat_at is when a sweep looks next: now. No notification
+        # will come for a job that finished long ago.
+        document.heartbeat_at = now()
+        document.attempts = 0
+        document.error_message = None
+        activity.detail = {**activity.detail, "reused_textract_job": True}
+        db.add(activity)
+        await db.commit()
+        await db.refresh(document)
+        return document_out(document)
+
+    run = await reserve_pages(db, user, document.id, document.page_count or 1)
+    # "uploaded" marks the request as running, so a parallel reprocess or delete waits.
+    document.status = DocumentStatus.UPLOADED
+    document.textract_started_at = None
+    document.error_message = None
+    db.add(activity)
+    await db.commit()
+
+    # No row locks are held from here on: S3 and Textract can be slow.
     try:
         stored = await asyncio.to_thread(aws.exists, document.s3_key)
     except UPSTREAM_ERRORS as exc:
+        await give_back(db, document, run, "Chưa kiểm tra được tệp gốc; hãy thử lại sau.")
         raise upstream_unavailable(exc, "Checking the original file") from None
     if not stored:
-        raise HTTPException(409, "Không còn tệp gốc; hãy xoá và tải lại tài liệu")
-    run = await reserve_pages(db, user, document.id, document.page_count or 1)
-    db.add(
-        Activity(
-            owner_id=user.id,
-            action="document_reprocessed",
-            detail={"document_id": str(document_id)},
-        )
-    )
+        message = "Không còn tệp gốc; hãy xoá và tải lại tài liệu"
+        await give_back(db, document, run, message)
+        raise HTTPException(409, message)
     await start_textract(db, document, run)
     return document_out(document)
+
+
+async def give_back(db: AsyncSession, document: Document, run: TextractRun, message: str) -> None:
+    """A reprocess that could not start: mark the document failed and return the pages."""
+    document.status = DocumentStatus.FAILED
+    document.error_message = message
+    await db.delete(run)
+    await db.commit()
 
 
 @app.delete("/api/v1/documents/{document_id}", status_code=204)
@@ -443,11 +578,21 @@ async def delete_document(
     document = await owned_document(db, user, document_id, lock=True)
     if is_locked(document):
         raise HTTPException(409, "Tài liệu đang được xử lý; hãy xoá sau khi xử lý xong")
+    # "deleting" tells workers to stop and keeps other requests away while the stored data
+    # goes, without holding a row lock across the S3 and Pinecone calls.
+    document.status = DocumentStatus.DELETING
+    await db.commit()
     try:
         await asyncio.to_thread(vector_store.delete_document, str(user.id), str(document.id))
         await asyncio.to_thread(aws.delete_prefix, prefix_of(document))
-    except UPSTREAM_ERRORS as exc:
-        raise upstream_unavailable(exc, "Deleting document data") from None
+    except Exception as exc:
+        # Whatever went wrong, leave the document where the user can try again.
+        document.status = DocumentStatus.FAILED
+        document.error_message = "Xoá chưa xong; hãy thử xoá lại."
+        await db.commit()
+        if isinstance(exc, UPSTREAM_ERRORS):
+            raise upstream_unavailable(exc, "Deleting document data") from None
+        raise
     filename = document.filename
     await db.delete(document)
     db.add(

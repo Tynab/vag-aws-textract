@@ -1,6 +1,6 @@
 "use client";
 
-import { ChangeEvent, FormEvent, useCallback, useEffect, useMemo, useState } from "react";
+import { ChangeEvent, FormEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   BookOpen,
   ExternalLink,
@@ -29,7 +29,9 @@ import { PagePreview, Preview } from "./page-preview";
 import { StatusBadge } from "./status-badge";
 
 type Notice = { kind: "info" | "error"; text: string } | null;
-type Props = { user: User; limits: Limits; onSignedOut: (expired: boolean) => void };
+/** Why the dashboard closed: the session ran out, or the user signed out (fully or not). */
+export type SignOut = "expired" | "signed-out" | "signed-out-locally";
+type Props = { user: User; limits: Limits; onSignedOut: (reason: SignOut) => void };
 
 const ACCEPT = ".pdf,.png,.jpg,.jpeg,.tif,.tiff,application/pdf,image/png,image/jpeg,image/tiff";
 
@@ -54,7 +56,7 @@ export function Dashboard({ user, limits, onSignedOut }: Props) {
   const fail = useCallback(
     (error: unknown, fallback: string) => {
       if (error instanceof ApiError && error.status === 401) {
-        onSignedOut(true);
+        onSignedOut("expired");
         return;
       }
       setNotice({ kind: "error", text: error instanceof Error ? error.message : fallback });
@@ -62,16 +64,21 @@ export function Dashboard({ user, limits, onSignedOut }: Props) {
     [onSignedOut],
   );
 
+  // Each list request gets a number; only the newest one may update the screen, so a slow
+  // poll that answers after an upload or a delete cannot bring back an older list.
+  const loadCount = useRef(0);
   const load = useCallback(async () => {
+    const mine = ++loadCount.current;
     try {
       const items = await api.documents();
+      if (mine !== loadCount.current) return;
       setDocuments(items);
       // Drop selections that are gone or no longer ready.
       const ready = new Set(items.filter((item) => item.status === "ready").map((item) => item.id));
       setSelected((current) => current.filter((id) => ready.has(id)));
       setLoaded(true);
     } catch (error) {
-      fail(error, "Không tải được danh sách tài liệu");
+      if (mine === loadCount.current) fail(error, "Không tải được danh sách tài liệu");
     }
   }, [fail]);
 
@@ -80,7 +87,10 @@ export function Dashboard({ user, limits, onSignedOut }: Props) {
     return () => window.clearTimeout(timer);
   }, [load]);
 
-  const processing = documents.some((item) => PROCESSING.has(item.status));
+  // A running delete (locked) also ends with the document gone, so keep polling for it.
+  const processing = documents.some(
+    (item) => PROCESSING.has(item.status) || (item.status === "deleting" && item.locked),
+  );
   useEffect(() => {
     if (!processing) return;
     const timer = window.setInterval(() => void load(), 5000);
@@ -158,8 +168,10 @@ export function Dashboard({ user, limits, onSignedOut }: Props) {
 
   function reprocess(doc: DocumentItem) {
     const pages = doc.page_count ? `${doc.page_count} trang` : "tài liệu";
-    if (!window.confirm(`Chạy lại Textract và lập chỉ mục cho ${pages}? Thao tác này tính phí.`))
-      return;
+    const question =
+      `Lập chỉ mục lại ${pages}? Kết quả Textract cũ được dùng lại nếu còn hạn; ` +
+      "nếu không, hệ thống chạy lại Textract và tính phí.";
+    if (!window.confirm(question)) return;
     void act(doc.id, () => api.reprocess(doc.id), "Không xử lý lại được tài liệu");
   }
 
@@ -192,7 +204,11 @@ export function Dashboard({ user, limits, onSignedOut }: Props) {
     } catch (error) {
       if (error instanceof ApiError && error.status === 401) return fail(error, "");
       const message = error instanceof Error ? error.message : "Không mở được ảnh trang";
-      setPreview((current) => (current ? { ...current, error: message } : current));
+      setPreview((current) =>
+        current?.document_id === citation.document_id && current.page === citation.page
+          ? { ...current, error: message }
+          : current,
+      );
     }
   }
 
@@ -218,10 +234,13 @@ export function Dashboard({ user, limits, onSignedOut }: Props) {
   }
 
   async function logout() {
+    // The browser is signed out either way; say so when the server could not end the
+    // session on other devices.
     try {
       await api.logout();
-    } finally {
-      onSignedOut(false);
+      onSignedOut("signed-out");
+    } catch {
+      onSignedOut("signed-out-locally");
     }
   }
 
@@ -251,7 +270,12 @@ export function Dashboard({ user, limits, onSignedOut }: Props) {
             <strong>{user.full_name}</strong>
             <small>{user.email}</small>
           </div>
-          <button type="button" title="Đăng xuất" aria-label="Đăng xuất" onClick={logout}>
+          <button
+            type="button"
+            title="Đăng xuất trên mọi thiết bị"
+            aria-label="Đăng xuất trên mọi thiết bị"
+            onClick={logout}
+          >
             <LogOut aria-hidden />
           </button>
         </div>

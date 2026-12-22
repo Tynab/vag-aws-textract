@@ -19,10 +19,18 @@ class Settings(BaseSettings):
     # The web app talks to the API through its own proxy, so CORS is only for other clients.
     cors_origins: str = "http://localhost:3000"
     access_token_minutes: int = Field(default=480, ge=5)
-    # Anyone who can reach the site can create an account while this is on.
-    allow_registration: bool = True
+    # Anyone who can reach the site can create an account while this is on. Unset: open in
+    # development, closed when APP_ENV=production.
+    allow_registration: bool | None = None
+    # New accounts per client IP per hour (each account gets its own daily quotas).
+    registrations_per_ip_per_hour: int = Field(default=5, ge=1)
+    # Failed logins in the window before more attempts are refused: per e-mail from one IP,
+    # and per IP across all e-mails (password spraying).
     login_max_failed_attempts: int = Field(default=10, ge=1)
+    login_max_failed_per_ip: int = Field(default=50, ge=1)
     login_lockout_seconds: int = Field(default=900, ge=1)
+    # Password hashes computed at once; each takes ~70 ms of CPU and memory.
+    max_concurrent_password_hashes: int = Field(default=4, ge=1)
 
     # Upload limits. Textract accepts PDF/TIFF up to 500 MB and 3,000 pages and
     # PNG/JPEG up to 10 MB; every page costs Textract and OpenAI money.
@@ -31,6 +39,8 @@ class Settings(BaseSettings):
     # Per user, over a rolling 24 hours. 0 turns the limit off.
     daily_page_quota: int = Field(default=2000, ge=0)
     daily_query_quota: int = Field(default=300, ge=0)
+    # Pages for all users together per rolling 24 hours, a ceiling on Textract spend.
+    global_daily_page_quota: int = Field(default=20000, ge=0)
     max_pending_documents_per_user: int = Field(default=10, ge=1)
 
     postgres_user: str
@@ -41,6 +51,10 @@ class Settings(BaseSettings):
     postgres_sslmode: SslMode = "disable"
     db_pool_size: int = Field(default=5, ge=1)
     db_max_overflow: int = Field(default=10, ge=0)
+    # Server-side guards so a stuck request cannot hold locks or connections for long.
+    db_statement_timeout_ms: int = Field(default=30_000, ge=0)
+    db_lock_timeout_ms: int = Field(default=10_000, ge=0)
+    db_idle_in_transaction_timeout_ms: int = Field(default=60_000, ge=0)
 
     aws_region: str
     aws_access_key_id: str | None = None
@@ -63,6 +77,12 @@ class Settings(BaseSettings):
     # treated as abandoned: a worker picks it up again and the user may delete it.
     processing_stale_minutes: int = Field(default=15, ge=2)
     worker_poll_seconds: int = Field(default=10, ge=1)
+    # Documents one worker indexes at the same time.
+    worker_concurrency: int = Field(default=2, ge=1, le=16)
+    # Tries per Textract job, including retries after temporary provider errors.
+    max_processing_attempts: int = Field(default=5, ge=1, le=20)
+    # Reprocessing reuses a successful Textract job younger than this (results live 7 days).
+    textract_result_reuse_days: int = Field(default=6, ge=0, le=6)
     # Longest side, in pixels, of the page images kept for answering.
     page_image_max_pixels: int = Field(default=2000, ge=500, le=4000)
     page_image_dpi: int = Field(default=144, ge=72, le=300)
@@ -118,6 +138,12 @@ class Settings(BaseSettings):
     @property
     def is_production(self) -> bool:
         return self.app_env.lower() == "production"
+
+    @property
+    def registration_open(self) -> bool:
+        if self.allow_registration is None:
+            return not self.is_production
+        return self.allow_registration
 
     @property
     def textract_features(self) -> list[str]:

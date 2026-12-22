@@ -80,12 +80,27 @@ class _Document:
         return str(block.get("Text") or "")
 
     def render_table(self, table_id: str) -> str:
-        rows: dict[int, dict[int, str]] = defaultdict(dict)
-        for cell_id in _child_ids(self.by_id[table_id]):
+        table = self.by_id[table_id]
+        texts: dict[str, str] = {}
+        for cell_id in _child_ids(table):
             cell = self.by_id.get(cell_id)
-            if not cell or cell.get("BlockType") != "CELL":
+            if cell and cell.get("BlockType") == "CELL":
+                texts[cell_id] = " ".join(
+                    filter(None, (self.word_text(i) for i in _child_ids(cell)))
+                )
+        # A merged cell's words sit in the cells it covers; repeat its whole text in each of
+        # them so every row (or column) keeps its label.
+        for relation in table.get("Relationships") or []:
+            if relation.get("Type") != "MERGED_CELL":
                 continue
-            text = " ".join(filter(None, (self.word_text(i) for i in _child_ids(cell))))
+            for merged_id in relation.get("Ids") or []:
+                parts = [cid for cid in _child_ids(self.by_id.get(merged_id) or {}) if cid in texts]
+                merged_text = " ".join(filter(None, (texts[cid] for cid in parts)))
+                for cid in parts:
+                    texts[cid] = merged_text
+        rows: dict[int, dict[int, str]] = defaultdict(dict)
+        for cell_id, text in texts.items():
+            cell = self.by_id[cell_id]
             rows[int(cell.get("RowIndex") or 1)][int(cell.get("ColumnIndex") or 1)] = text
         rendered = []
         for row_index in sorted(rows):
@@ -94,9 +109,52 @@ class _Document:
             rendered.append(" | ".join(cells.get(column, "") for column in range(1, width + 1)))
         return "\n".join(line for line in rendered if line.strip(" |"))
 
+    def in_tables(self, line: Block, tables: set[str]) -> bool:
+        """Whether every word of the line sits in one of the given tables."""
+        words = _child_ids(line)
+        return bool(words) and all(self.word_table.get(word) in tables for word in words)
+
+
+# Repeated on every page and useless for answering questions.
+SKIPPED_LAYOUTS = {"LAYOUT_HEADER", "LAYOUT_FOOTER", "LAYOUT_PAGE_NUMBER"}
+
 
 def _lines_by_position(lines: Iterable[Block]) -> list[str]:
     return [line["Text"] for line in sorted(lines, key=_position) if line.get("Text")]
+
+
+def _page_text(document: _Document, layouts: list[Block], page_lines: list[Block]) -> str:
+    # First find the tables that will be written as tables, so their words are not written
+    # a second time as plain lines wherever else they appear on the page.
+    table_ids: dict[str, list[str]] = {}
+    for layout in layouts:
+        if layout.get("BlockType") == "LAYOUT_TABLE":
+            tables = document.tables_for(layout, document.lines_under(layout))
+            rendered = [table for table in tables if document.render_table(table)]
+            if rendered:
+                table_ids[layout["Id"]] = rendered
+    rendered_tables = {table for tables in table_ids.values() for table in tables}
+
+    parts: list[str] = []
+    used_lines: set[str] = {
+        line["Id"] for line in page_lines if document.in_tables(line, rendered_tables)
+    }
+    written_tables: set[str] = set()
+    for layout in layouts:
+        lines = [line for line in document.lines_under(layout) if line["Id"] not in used_lines]
+        used_lines.update(line["Id"] for line in lines)
+        if layout.get("BlockType") in SKIPPED_LAYOUTS:
+            continue
+        for table in table_ids.get(layout.get("Id", ""), []):
+            if table not in written_tables:
+                written_tables.add(table)
+                parts.append(document.render_table(table))
+        # Captions or notes inside a table area but outside every cell stay as text.
+        if text := "\n".join(line["Text"] for line in lines if line.get("Text")):
+            parts.append(text)
+    leftover = [line for line in page_lines if line.get("Id") not in used_lines]
+    parts.extend(_lines_by_position(leftover))
+    return "\n\n".join(parts)
 
 
 def extract_pages(result: dict[str, Any]) -> dict[int, str]:
@@ -113,46 +171,11 @@ def extract_pages(result: dict[str, Any]) -> dict[int, str]:
     pages: dict[int, str] = {}
     for page in sorted(set(lines_by_page) | set(layouts_by_page)):
         layouts = layouts_by_page.get(page)
-        if not layouts:
-            text = "\n".join(_lines_by_position(lines_by_page.get(page, [])))
+        page_lines = lines_by_page.get(page, [])
+        if layouts:
+            text = _page_text(document, layouts, page_lines)
         else:
-            parts: list[str] = []
-            used_lines: set[str] = set()
-            used_tables: set[str] = set()
-            for layout in layouts:
-                lines = [
-                    line for line in document.lines_under(layout) if line["Id"] not in used_lines
-                ]
-                if layout.get("BlockType") == "LAYOUT_TABLE":
-                    tables = [t for t in document.tables_for(layout, lines) if t not in used_tables]
-                    rendered = [document.render_table(table_id) for table_id in tables]
-                    rendered = [table for table in rendered if table]
-                    if rendered:
-                        used_tables.update(tables)
-                        used_lines.update(line["Id"] for line in lines)
-                        parts.extend(rendered)
-                        # Captions or notes inside the table area but outside every cell.
-                        outside = [
-                            line["Text"]
-                            for line in lines
-                            if line.get("Text")
-                            and not any(
-                                document.word_table.get(word) in used_tables
-                                for word in _child_ids(line)
-                            )
-                        ]
-                        if outside:
-                            parts.append("\n".join(outside))
-                        continue
-                used_lines.update(line["Id"] for line in lines)
-                text = "\n".join(line["Text"] for line in lines if line.get("Text"))
-                if text:
-                    parts.append(text)
-            leftover = [
-                line for line in lines_by_page.get(page, []) if line.get("Id") not in used_lines
-            ]
-            parts.extend(_lines_by_position(leftover))
-            text = "\n\n".join(parts)
+            text = "\n".join(_lines_by_position(page_lines))
         if text.strip():
             pages[page] = text
     return pages

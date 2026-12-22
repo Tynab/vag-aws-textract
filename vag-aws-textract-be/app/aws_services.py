@@ -1,5 +1,8 @@
+import contextlib
+import gzip
 import json
 import logging
+import os
 from functools import cached_property
 from io import BytesIO
 from typing import Any, BinaryIO
@@ -44,21 +47,58 @@ def _session() -> boto3.Session:
     return boto3.Session(region_name=settings.aws_region, **credentials)
 
 
+# Block fields the indexer reads. Polygons, confidences and the like are dropped so a
+# long document's result fits in memory.
+_KEPT_FIELDS = (
+    "Id",
+    "BlockType",
+    "Text",
+    "Page",
+    "Relationships",
+    "RowIndex",
+    "ColumnIndex",
+    "SelectionStatus",
+)
+
+
+def slim_block(block: dict[str, Any]) -> dict[str, Any]:
+    slim = {key: block[key] for key in _KEPT_FIELDS if key in block}
+    box = (block.get("Geometry") or {}).get("BoundingBox") or {}
+    if box:
+        slim["Geometry"] = {"BoundingBox": {"Top": box.get("Top", 0), "Left": box.get("Left", 0)}}
+    return slim
+
+
 def content_disposition(filename: str, inline: bool) -> str:
     kind = "inline" if inline else "attachment"
-    ascii_name = filename.encode("ascii", "ignore").decode().replace('"', "") or "document"
+    ascii_name = (
+        filename.encode("ascii", "ignore").decode().replace('"', "").replace("\\", "") or "document"
+    )
     return f"{kind}; filename=\"{ascii_name}\"; filename*=UTF-8''{quote(filename)}"
 
 
 class AWS:
     def __init__(self) -> None:
         self.session = _session()
-        self.config = Config(retries={"max_attempts": 8, "mode": "adaptive"})
+        # SigV4 everywhere: botocore still presigns SigV2 links in some Regions, which S3
+        # refuses for newer buckets and for KMS-encrypted objects.
+        self.config = Config(
+            retries={"max_attempts": 8, "mode": "adaptive"},
+            signature_version="s3v4",
+        )
         self._region_checked = False
 
     @cached_property
     def s3(self) -> Any:
-        return self.session.client("s3", config=self.config)
+        # Links point at the Region's own endpoint (no redirect from the global one), as
+        # https://<bucket>.s3.<region>.amazonaws.com; a bucket name with dots would not match
+        # that TLS certificate, so it gets the path-style form instead.
+        endpoint = None
+        if not os.environ.get("AWS_ENDPOINT_URL") and not os.environ.get("AWS_ENDPOINT_URL_S3"):
+            endpoint = f"https://s3.{settings.aws_region}.amazonaws.com"
+        style = "path" if "." in settings.s3_bucket else "virtual"
+        config = self.config.merge(Config(s3={"addressing_style": style}))
+        return self.session.client("s3", config=config, endpoint_url=endpoint)
 
     @cached_property
     def textract(self) -> Any:
@@ -161,31 +201,53 @@ class AWS:
         response = self.textract.get_document_analysis(JobId=job_id, MaxResults=1)
         return response["JobStatus"], response.get("StatusMessage")
 
-    def analysis_result(self, job_id: str) -> dict[str, Any]:
-        pages: list[dict[str, Any]] = []
+    def analysis_result(self, job_id: str, raw_path: str | None = None) -> dict[str, Any]:
+        """Fetch every result page of a finished job.
+
+        Returns the blocks the indexer needs (see slim_block). When raw_path is given, the
+        full responses are also written there as gzipped JSON lines, one per result page,
+        without keeping them in memory.
+        """
+        blocks: list[dict[str, Any]] = []
+        warnings: list[Any] = []
+        first: dict[str, Any] | None = None
         token: str | None = None
-        while True:
-            kwargs: dict[str, Any] = {"JobId": job_id, "MaxResults": 1000}
-            if token:
-                kwargs["NextToken"] = token
-            response = self.textract.get_document_analysis(**kwargs)
-            status = response["JobStatus"]
-            if status not in JOB_FINISHED_OK:
-                raise TextractJobError(response.get("StatusMessage") or f"Textract: {status}")
-            pages.append(response)
-            token = response.get("NextToken")
-            if not token:
-                break
-        warnings = [warning for page in pages for warning in page.get("Warnings") or []]
+        with contextlib.ExitStack() as stack:
+            raw = (
+                stack.enter_context(gzip.open(raw_path, "wt", encoding="utf-8"))
+                if raw_path
+                else None
+            )
+            while True:
+                kwargs: dict[str, Any] = {"JobId": job_id, "MaxResults": 1000}
+                if token:
+                    kwargs["NextToken"] = token
+                response = self.textract.get_document_analysis(**kwargs)
+                status = response["JobStatus"]
+                if status not in JOB_FINISHED_OK:
+                    raise TextractJobError(response.get("StatusMessage") or f"Textract: {status}")
+                if raw is not None:
+                    raw.write(json.dumps(response, ensure_ascii=False, default=str) + "\n")
+                if first is None:
+                    first = {key: response.get(key) for key in ("JobStatus", "DocumentMetadata")}
+                blocks.extend(slim_block(block) for block in response.get("Blocks") or [])
+                warnings.extend(response.get("Warnings") or [])
+                token = response.get("NextToken")
+                if not token:
+                    break
         if warnings:
             logger.warning("Textract job %s finished with warnings: %s", job_id, warnings[:5])
+        assert first is not None
         return {
-            "JobStatus": pages[0]["JobStatus"],
-            "DocumentMetadata": pages[0].get("DocumentMetadata", {}),
-            "AnalyzeDocumentModelVersion": pages[0].get("AnalyzeDocumentModelVersion"),
+            "JobStatus": first["JobStatus"],
+            "DocumentMetadata": first.get("DocumentMetadata") or {},
             "Warnings": warnings,
-            "Blocks": [block for page in pages for block in page.get("Blocks", [])],
+            "Blocks": blocks,
         }
+
+    def upload_path(self, path: str, key: str, content_type: str) -> None:
+        with open(path, "rb") as source:
+            self.put_file(source, key, content_type)
 
     @staticmethod
     def notification(body: str) -> dict[str, Any]:

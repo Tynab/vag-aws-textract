@@ -42,25 +42,30 @@ class CheckedFile:
 
 
 def sniff(head: bytes) -> str | None:
-    # A PDF may start with a few junk bytes; readers accept "%PDF-" within the first 1 KB.
-    if b"%PDF-" in head[:1024]:
-        return "application/pdf"
     for signature, content_type in SIGNATURES:
         if head.startswith(signature):
             return content_type
+    # A PDF may start with a few junk bytes; readers accept "%PDF-" within the first 1 KB.
+    if b"%PDF-" in head[:1024]:
+        return "application/pdf"
     return None
 
 
 def clean_filename(name: str | None, extension: str) -> str:
+    """A safe display name that always ends with the extension of the real file type."""
     raw = PureWindowsPath(PurePosixPath(name or "").name).name
     raw = unicodedata.normalize("NFC", raw)
-    cleaned = "".join(char for char in raw if unicodedata.category(char)[0] != "C").strip(" .")
-    if not cleaned:
-        cleaned = f"document{extension}"
-    if len(cleaned) > 200:
-        stem, suffix = Path(cleaned).stem, Path(cleaned).suffix[:20]
-        cleaned = stem[: 200 - len(suffix)] + suffix
-    return cleaned
+    cleaned = "".join(
+        char for char in raw if unicodedata.category(char)[0] != "C" and char not in '\\"'
+    ).strip(" .")
+    stem = Path(cleaned).stem if Path(cleaned).suffix else cleaned
+    stem = stem.strip(" .") or "document"
+    # "scan.jpeg" stays as it is; "evil.html" holding a PDF becomes "evil.pdf".
+    same_type = {".jpeg": ".jpg", ".tif": ".tiff"}
+    suffix = Path(cleaned).suffix.lower()
+    if same_type.get(suffix, suffix) == extension:
+        extension = Path(cleaned).suffix
+    return stem[: 200 - len(extension)] + extension
 
 
 def check_file(path: Path, size: int, max_pages: int) -> CheckedFile:
@@ -85,16 +90,19 @@ def check_file(path: Path, size: int, max_pages: int) -> CheckedFile:
             raise UploadRejected("Ảnh PNG/JPEG tối đa 10 MB (giới hạn của Textract)", 413)
         try:
             with Image.open(path) as image:
-                pages = int(getattr(image, "n_frames", 1))
-                if pages > max_pages:
-                    raise UploadRejected(
-                        f"Tài liệu có {pages} trang, vượt giới hạn {max_pages} trang", 413
-                    )
-                # Every frame of a TIFF has its own size.
-                for frame in range(pages):
-                    image.seek(frame)
+                # Walk the frames ourselves and stop past the limit: n_frames would read
+                # every frame of a TIFF made of millions of tiny ones.
+                pages = 0
+                while True:
                     if max(image.size) > MAX_IMAGE_SIDE:
                         raise UploadRejected(f"Ảnh tối đa {MAX_IMAGE_SIDE} điểm ảnh mỗi cạnh")
+                    pages += 1
+                    if pages > max_pages:
+                        raise UploadRejected(f"Tài liệu vượt giới hạn {max_pages} trang", 413)
+                    try:
+                        image.seek(pages)
+                    except EOFError:
+                        break
         except UploadRejected:
             raise
         except (UnidentifiedImageError, Image.DecompressionBombError, OSError) as exc:
